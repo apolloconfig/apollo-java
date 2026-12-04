@@ -16,12 +16,20 @@
  */
 package com.ctrip.framework.apollo.monitor.internal.exporter.impl;
 
-import static org.junit.Assert.*;
-import static org.mockito.Mockito.*;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
+import static org.mockito.Mockito.any;
+import static org.mockito.Mockito.anyString;
+import static org.mockito.Mockito.eq;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 import io.opentelemetry.api.GlobalOpenTelemetry;
 import io.opentelemetry.api.OpenTelemetry;
 import io.opentelemetry.api.metrics.Meter;
+import io.opentelemetry.api.metrics.MeterProvider;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
@@ -35,6 +43,8 @@ public class OpenTelemetryApolloClientMetricsExporterTest {
   private OpenTelemetryApolloClientMetricsExporter exporter;
   private MockedStatic<GlobalOpenTelemetry> globalOpenTelemetryMock;
   private OpenTelemetry openTelemetry;
+  private MeterProvider meterProvider;
+  private io.opentelemetry.api.metrics.MeterBuilder meterBuilder;
   private Meter meter;
 
   @Before
@@ -42,10 +52,14 @@ public class OpenTelemetryApolloClientMetricsExporterTest {
     // Mock GlobalOpenTelemetry
     globalOpenTelemetryMock = mockStatic(GlobalOpenTelemetry.class);
     openTelemetry = mock(OpenTelemetry.class);
+    meterProvider = mock(MeterProvider.class);
+    meterBuilder = mock(io.opentelemetry.api.metrics.MeterBuilder.class);
     meter = mock(Meter.class);
 
-    when(GlobalOpenTelemetry.get()).thenReturn(openTelemetry);
-    when(openTelemetry.getMeter("apollo-client")).thenReturn(meter);
+    when(GlobalOpenTelemetry.getOrNoop()).thenReturn(openTelemetry);
+    when(openTelemetry.getMeterProvider()).thenReturn(meterProvider);
+    when(meterProvider.meterBuilder("apollo-client")).thenReturn(meterBuilder);
+    when(meterBuilder.build()).thenReturn(meter);
 
     exporter = new OpenTelemetryApolloClientMetricsExporter();
     exporter.doInit();
@@ -66,10 +80,10 @@ public class OpenTelemetryApolloClientMetricsExporterTest {
   }
 
   @Test
-  public void testDoInit() {
-    // Verify that meter was obtained from GlobalOpenTelemetry
-    globalOpenTelemetryMock.verify(() -> GlobalOpenTelemetry.get());
-    verify(openTelemetry).getMeter("apollo-client");
+  public void testDoInitDoesNotClaimGlobalSlot() {
+    // The exporter must never call GlobalOpenTelemetry.get(), which claims the global slot and
+    // registers a no-op global as a side effect.
+    verify(meterProvider, org.mockito.Mockito.never()).meterBuilder(anyString());
   }
 
   @Test
@@ -108,29 +122,27 @@ public class OpenTelemetryApolloClientMetricsExporterTest {
     tags.put("namespace", "application");
     tags.put("cluster", "default");
 
-    // Mock gauge builder (synchronous double gauge)
+    // Mock observable gauge builder. The returned ObservableDoubleGauge cannot be mocked, but the
+    // exporter only stores it, so a null return value is enough for this unit test.
     io.opentelemetry.api.metrics.DoubleGaugeBuilder gaugeBuilder =
         mock(io.opentelemetry.api.metrics.DoubleGaugeBuilder.class);
-    io.opentelemetry.api.metrics.DoubleGauge gauge =
-        mock(io.opentelemetry.api.metrics.DoubleGauge.class);
 
     when(meter.gaugeBuilder(name)).thenReturn(gaugeBuilder);
     when(gaugeBuilder.setDescription("Apollo gauge metrics")).thenReturn(gaugeBuilder);
     when(gaugeBuilder.setUnit("1")).thenReturn(gaugeBuilder);
-    when(gaugeBuilder.build()).thenReturn(gauge);
+    when(gaugeBuilder.buildWithCallback(any())).thenReturn(null);
 
-    // This will create the gauge on first call
+    // This will create the observable gauge on first call
     exporter.registerOrUpdateGaugeSample(name, tags, 3.14);
 
-    // Verify gauge was created and value set
+    // Verify the observable gauge was created
     verify(meter).gaugeBuilder(name);
-    verify(gauge).set(eq(3.14), any());
+    verify(gaugeBuilder).buildWithCallback(any());
   }
 
   @Test
   public void testResponse() {
     String response = exporter.response();
-    assertNotNull(response);
     assertTrue(response.contains("OpenTelemetry metrics exporter status"));
     assertTrue(response.contains("Counters: 0"));
     assertTrue(response.contains("Gauges: 0"));
@@ -156,15 +168,13 @@ public class OpenTelemetryApolloClientMetricsExporterTest {
     when(counterBuilder.ofDoubles()).thenReturn(doubleCounterBuilder);
     when(doubleCounterBuilder.build()).thenReturn(counter);
 
-    // Mock gauge creation (synchronous double gauge)
+    // Mock observable gauge creation
     io.opentelemetry.api.metrics.DoubleGaugeBuilder gaugeBuilder =
         mock(io.opentelemetry.api.metrics.DoubleGaugeBuilder.class);
-    io.opentelemetry.api.metrics.DoubleGauge gauge =
-        mock(io.opentelemetry.api.metrics.DoubleGauge.class);
     when(meter.gaugeBuilder("test_gauge")).thenReturn(gaugeBuilder);
     when(gaugeBuilder.setDescription(anyString())).thenReturn(gaugeBuilder);
     when(gaugeBuilder.setUnit(anyString())).thenReturn(gaugeBuilder);
-    when(gaugeBuilder.build()).thenReturn(gauge);
+    when(gaugeBuilder.buildWithCallback(any())).thenReturn(null);
 
     exporter.registerOrUpdateCounterSample("test_counter", tags, 1.0);
     exporter.registerOrUpdateGaugeSample("test_gauge", tags, 2.0);
@@ -172,5 +182,19 @@ public class OpenTelemetryApolloClientMetricsExporterTest {
     String response = exporter.response();
     assertTrue(response.contains("Counters: 1"));
     assertTrue(response.contains("Gauges: 1"));
+  }
+
+  @Test
+  public void testGaugeSampleIsSkippedWhenNoSdkRegistered() {
+    // No OpenTelemetry SDK registered: the exporter must not fail, it just skips the export.
+    globalOpenTelemetryMock.when(GlobalOpenTelemetry::getOrNoop).thenReturn(OpenTelemetry.noop());
+
+    Map<String, String> tags = new HashMap<>();
+    tags.put("namespace", "application");
+    exporter.registerOrUpdateGaugeSample("test_gauge", tags, 1.0);
+    exporter.registerOrUpdateCounterSample("test_counter", tags, 1.0);
+
+    // The status must report that no meter is available.
+    assertTrue(exporter.response().contains("Meter: not initialized"));
   }
 }

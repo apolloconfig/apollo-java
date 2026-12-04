@@ -17,6 +17,9 @@
 package com.ctrip.framework.apollo.monitor.internal.exporter.impl;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertTrue;
 
 import io.opentelemetry.api.GlobalOpenTelemetry;
 import io.opentelemetry.sdk.OpenTelemetrySdk;
@@ -124,5 +127,113 @@ public class OpenTelemetryApolloClientMetricsExporterIntegrationTest {
     exporter.registerOrUpdateCounterSample("apollo_client_exception_num", tags, 3.0);
 
     assertEquals(5.0, latestCounterValue("apollo_client_exception_num"), 0.0001);
+  }
+
+  /**
+   * Regression test: a gauge series must survive a collection cycle in which no new event happened.
+   *
+   * <p>A synchronous gauge only produces a point when it is set, so with a delta-preferred metric
+   * reader the series disappears from the second collection onwards. Observable gauges are asked
+   * for their value on every collection, so the last known value keeps being reported.
+   */
+  @Test
+  public void gaugeShouldStillBeReportedWhenNoNewEventHappened() {
+    InMemoryMetricReader deltaReader = InMemoryMetricReader.createDelta();
+    SdkMeterProvider deltaProvider =
+        SdkMeterProvider.builder().registerMetricReader(deltaReader).build();
+    OpenTelemetrySdk deltaSdk = OpenTelemetrySdk.builder().setMeterProvider(deltaProvider).build();
+
+    GlobalOpenTelemetry.resetForTest();
+    GlobalOpenTelemetry.set(deltaSdk);
+    try {
+      OpenTelemetryApolloClientMetricsExporter deltaExporter =
+          new OpenTelemetryApolloClientMetricsExporter();
+      deltaExporter.doInit();
+
+      Map<String, String> tags = new HashMap<>();
+      tags.put("namespace", "application");
+      deltaExporter.registerOrUpdateGaugeSample("apollo_client_namespace_item_num", tags, 12.0);
+
+      // First collection happens right after the event and must contain the gauge.
+      assertEquals("first collection should report the gauge", 1,
+          gaugePointCount(deltaReader, "apollo_client_namespace_item_num"));
+      // No further event happens: the idle collection must still report the last known value.
+      assertEquals("idle collection should still report the gauge", 1,
+          gaugePointCount(deltaReader, "apollo_client_namespace_item_num"));
+
+      assertEquals(12.0, gaugeValue(deltaReader, "apollo_client_namespace_item_num"), 0.0001);
+    } finally {
+      GlobalOpenTelemetry.resetForTest();
+      deltaProvider.close();
+    }
+  }
+
+  /**
+   * Regression test: initializing the exporter before the application registers its OpenTelemetry
+   * SDK must not prevent the SDK from being registered afterwards, and metrics must be exported
+   * once the SDK is available.
+   */
+  @Test
+  public void sdkCanBeRegisteredAfterExporterIsInitialized() {
+    GlobalOpenTelemetry.resetForTest();
+
+    // Apollo starts first: the exporter initializes while no SDK is registered.
+    OpenTelemetryApolloClientMetricsExporter earlyExporter =
+        new OpenTelemetryApolloClientMetricsExporter();
+    earlyExporter.doInit();
+
+    // The application registers its SDK afterwards. This must not fail.
+    SdkMeterProvider lateProvider = SdkMeterProvider.builder().build();
+    OpenTelemetrySdk.builder().setMeterProvider(lateProvider).buildAndRegisterGlobal();
+
+    Map<String, String> tags = new HashMap<>();
+    tags.put("namespace", "application");
+    earlyExporter.registerOrUpdateCounterSample("apollo_client_exception_num", tags, 4.0);
+
+    assertTrue("exporter should report a meter once the SDK is registered",
+        earlyExporter.response().contains("Meter: apollo-client"));
+  }
+
+  @Test
+  public void exporterShouldNotClaimTheGlobalOpenTelemetrySlot() {
+    GlobalOpenTelemetry.resetForTest();
+
+    // Apollo starts first and the exporter resolves the global.
+    OpenTelemetryApolloClientMetricsExporter earlyExporter =
+        new OpenTelemetryApolloClientMetricsExporter();
+    earlyExporter.doInit();
+    earlyExporter.registerOrUpdateGaugeSample("apollo_client_namespace_item_num",
+        new HashMap<>(), 1.0);
+
+    // The global must still be unset so the application can register its SDK.
+    assertFalse("exporter must not claim the global OpenTelemetry slot",
+        GlobalOpenTelemetry.isSet());
+  }
+
+  private int gaugePointCount(InMemoryMetricReader metricReader, String metricName) {
+    int count = 0;
+    for (MetricData md : metricReader.collectAllMetrics()) {
+      if (metricName.equals(md.getName())) {
+        count += md.getDoubleGaugeData().getPoints().size();
+      }
+    }
+    return count;
+  }
+
+  private double gaugeValue(InMemoryMetricReader metricReader, String metricName) {
+    for (MetricData md : metricReader.collectAllMetrics()) {
+      if (metricName.equals(md.getName())) {
+        return md.getDoubleGaugeData().getPoints().stream().findFirst()
+            .orElseThrow(() -> new AssertionError("No gauge point for " + metricName)).getValue();
+      }
+    }
+    throw new AssertionError("Metric not found: " + metricName);
+  }
+
+  @Test
+  public void exporterShouldReportStatus() {
+    String response = exporter.response();
+    assertNotNull(response);
+    assertTrue(response.contains("OpenTelemetry metrics exporter status"));
   }
 }
