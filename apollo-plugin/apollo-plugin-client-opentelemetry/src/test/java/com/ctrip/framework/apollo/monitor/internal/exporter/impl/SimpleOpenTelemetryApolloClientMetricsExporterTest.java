@@ -16,7 +16,9 @@
  */
 package com.ctrip.framework.apollo.monitor.internal.exporter.impl;
 
-import static org.junit.Assert.*;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertTrue;
 
 import org.junit.Before;
 import org.junit.Test;
@@ -58,14 +60,7 @@ public class SimpleOpenTelemetryApolloClientMetricsExporterTest {
     Map<String, String> tags = new HashMap<>();
     tags.put("namespace", "application");
 
-    try {
-      exporter.registerOrUpdateCounterSample(name, tags, 1.0);
-      // If we get here, it means no exception was thrown
-      assertTrue(true);
-    } catch (Exception e) {
-      // It's okay if it throws exception when not initialized
-      // This depends on OpenTelemetry API behavior
-    }
+    exporter.registerOrUpdateCounterSample(name, tags, 1.0);
   }
 
   @Test
@@ -75,14 +70,7 @@ public class SimpleOpenTelemetryApolloClientMetricsExporterTest {
     Map<String, String> tags = new HashMap<>();
     tags.put("namespace", "application");
 
-    try {
-      exporter.registerOrUpdateGaugeSample(name, tags, 3.14);
-      // If we get here, it means no exception was thrown
-      assertTrue(true);
-    } catch (Exception e) {
-      // It's okay if it throws exception when not initialized
-      // This depends on OpenTelemetry API behavior
-    }
+    exporter.registerOrUpdateGaugeSample(name, tags, 3.14);
   }
 
   @Test
@@ -90,25 +78,15 @@ public class SimpleOpenTelemetryApolloClientMetricsExporterTest {
     String name = "test_metric";
     Map<String, String> emptyTags = new HashMap<>();
 
-    try {
-      exporter.registerOrUpdateCounterSample(name, emptyTags, 1.0);
-      exporter.registerOrUpdateGaugeSample(name, emptyTags, 2.0);
-      assertTrue(true);
-    } catch (Exception e) {
-      // Acceptable if it throws exception
-    }
+    exporter.registerOrUpdateCounterSample(name, emptyTags, 1.0);
+    exporter.registerOrUpdateGaugeSample(name, emptyTags, 2.0);
   }
 
   @Test
   public void testNullTags() {
     String name = "test_metric";
 
-    try {
-      exporter.registerOrUpdateCounterSample(name, null, 1.0);
-      exporter.registerOrUpdateGaugeSample(name, null, 2.0);
-      assertTrue(true);
-    } catch (Exception e) {
-      // Acceptable if it throws exception for null tags
-    }
+    exporter.registerOrUpdateCounterSample(name, null, 1.0);
+    exporter.registerOrUpdateGaugeSample(name, null, 2.0);
   }
 }
