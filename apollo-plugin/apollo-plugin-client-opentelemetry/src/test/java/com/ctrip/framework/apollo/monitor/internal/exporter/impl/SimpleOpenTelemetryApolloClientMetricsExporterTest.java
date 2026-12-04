@@ -89,4 +89,20 @@ public class SimpleOpenTelemetryApolloClientMetricsExporterTest {
     exporter.registerOrUpdateCounterSample(name, null, 1.0);
     exporter.registerOrUpdateGaugeSample(name, null, 2.0);
   }
+
+  @Test
+  public void testNullAndEmptyTagsAfterInitialization() {
+    // Exercise null and empty tags on an initialized exporter. doInit() does not need an
+    // OpenTelemetry SDK, it only prepares the internal maps, so the exporter can be initialized
+    // here as well.
+    exporter.doInit();
+
+    exporter.registerOrUpdateCounterSample("test_counter", null, 1.0);
+    exporter.registerOrUpdateCounterSample("test_counter", new HashMap<>(), 1.0);
+    exporter.registerOrUpdateGaugeSample("test_gauge", null, 1.0);
+    exporter.registerOrUpdateGaugeSample("test_gauge", new HashMap<>(), 1.0);
+
+    String response = exporter.response();
+    assertTrue(response.contains("OpenTelemetry metrics exporter status"));
+  }
 }

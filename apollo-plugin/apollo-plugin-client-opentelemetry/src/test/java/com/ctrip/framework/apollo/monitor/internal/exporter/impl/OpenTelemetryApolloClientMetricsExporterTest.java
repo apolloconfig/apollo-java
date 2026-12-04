@@ -197,4 +197,38 @@ public class OpenTelemetryApolloClientMetricsExporterTest {
     // The status must report that no meter is available.
     assertTrue(exporter.response().contains("Meter: not initialized"));
   }
+
+  @Test
+  public void testNullAndEmptyTagsAfterInitialization() {
+    // The exporter is initialized in setUp(), so these calls go through the real code path with
+    // null and empty attribute maps.
+    io.opentelemetry.api.metrics.DoubleGaugeBuilder gaugeBuilder =
+        mock(io.opentelemetry.api.metrics.DoubleGaugeBuilder.class);
+    when(meter.gaugeBuilder("test_gauge")).thenReturn(gaugeBuilder);
+    when(gaugeBuilder.setDescription(anyString())).thenReturn(gaugeBuilder);
+    when(gaugeBuilder.setUnit(anyString())).thenReturn(gaugeBuilder);
+    when(gaugeBuilder.buildWithCallback(any())).thenReturn(null);
+
+    io.opentelemetry.api.metrics.LongCounterBuilder counterBuilder =
+        mock(io.opentelemetry.api.metrics.LongCounterBuilder.class);
+    io.opentelemetry.api.metrics.DoubleCounterBuilder doubleCounterBuilder =
+        mock(io.opentelemetry.api.metrics.DoubleCounterBuilder.class);
+    io.opentelemetry.api.metrics.DoubleCounter counter =
+        mock(io.opentelemetry.api.metrics.DoubleCounter.class);
+    when(meter.counterBuilder("test_counter")).thenReturn(counterBuilder);
+    when(counterBuilder.setDescription(anyString())).thenReturn(counterBuilder);
+    when(counterBuilder.setUnit(anyString())).thenReturn(counterBuilder);
+    when(counterBuilder.ofDoubles()).thenReturn(doubleCounterBuilder);
+    when(doubleCounterBuilder.build()).thenReturn(counter);
+
+    exporter.registerOrUpdateCounterSample("test_counter", null, 1.0);
+    exporter.registerOrUpdateCounterSample("test_counter", new HashMap<>(), 1.0);
+    exporter.registerOrUpdateGaugeSample("test_gauge", null, 1.0);
+    exporter.registerOrUpdateGaugeSample("test_gauge", new HashMap<>(), 1.0);
+
+    verify(meter).counterBuilder("test_counter");
+    verify(meter).gaugeBuilder("test_gauge");
+    // The counter must have been recorded for both the null and the empty tag map.
+    verify(counter, org.mockito.Mockito.times(2)).add(eq(1.0), any());
+  }
 }
