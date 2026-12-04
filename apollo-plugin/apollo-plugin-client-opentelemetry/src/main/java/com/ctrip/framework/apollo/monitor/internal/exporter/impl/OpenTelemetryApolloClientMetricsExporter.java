@@ -137,10 +137,9 @@ public class OpenTelemetryApolloClientMetricsExporter extends AbstractApolloClie
     // Register the observable gauge if not already registered. Its callback reports the cached
     // values on every collection, so no further action is needed when the gauge already exists.
     gaugeMap.computeIfAbsent(name, key -> {
-      ObservableDoubleGauge gauge = meter.gaugeBuilder(key)
-          .setDescription("Apollo gauge metrics")
-          .setUnit(GAUGE_UNIT)
-          .buildWithCallback(measurement -> reportGaugeValues(measurement, key));
+      ObservableDoubleGauge gauge =
+          meter.gaugeBuilder(key).setDescription("Apollo gauge metrics").setUnit(GAUGE_UNIT)
+              .buildWithCallback(measurement -> reportGaugeValues(measurement, key));
       // A null gauge is not expected from the OpenTelemetry API, but be defensive so that a
       // failure here does not break the metrics collection.
       return gauge != null ? gauge : NOOP_OBSERVABLE_GAUGE;
