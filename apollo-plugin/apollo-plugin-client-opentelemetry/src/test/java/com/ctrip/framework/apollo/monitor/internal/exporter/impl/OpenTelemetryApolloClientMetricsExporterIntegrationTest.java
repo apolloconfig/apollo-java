@@ -202,8 +202,8 @@ public class OpenTelemetryApolloClientMetricsExporterIntegrationTest {
     OpenTelemetryApolloClientMetricsExporter earlyExporter =
         new OpenTelemetryApolloClientMetricsExporter();
     earlyExporter.doInit();
-    earlyExporter.registerOrUpdateGaugeSample("apollo_client_namespace_item_num",
-        new HashMap<>(), 1.0);
+    earlyExporter.registerOrUpdateGaugeSample("apollo_client_namespace_item_num", new HashMap<>(),
+        1.0);
 
     // The global must still be unset so the application can register its SDK.
     assertFalse("exporter must not claim the global OpenTelemetry slot",
