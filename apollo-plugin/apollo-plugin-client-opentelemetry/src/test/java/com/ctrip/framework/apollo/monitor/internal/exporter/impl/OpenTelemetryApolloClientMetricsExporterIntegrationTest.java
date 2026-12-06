@@ -210,6 +210,48 @@ public class OpenTelemetryApolloClientMetricsExporterIntegrationTest {
         GlobalOpenTelemetry.isSet());
   }
 
+  /**
+   * Regression test: a gauge value that was recorded before the OpenTelemetry SDK was registered
+   * must be exported once the SDK becomes available, even when no further gauge update happens.
+   *
+   * <p>The value is cached while no meter is available, but the observable gauge can only be
+   * created once a meter exists. Without reconciling the cached values with the registered gauges
+   * during the periodic export, the gauge would never be created and the cached value would stay
+   * invisible.
+   */
+  @Test
+  public void gaugeRecordedBeforeSdkRegistrationIsExportedAfterRegistration() {
+    GlobalOpenTelemetry.resetForTest();
+
+    OpenTelemetryApolloClientMetricsExporter earlyExporter =
+        new OpenTelemetryApolloClientMetricsExporter();
+    earlyExporter.doInit();
+
+    // Record the value while no SDK is registered: it can only be cached.
+    Map<String, String> tags = new HashMap<>();
+    tags.put("namespace", "application");
+    earlyExporter.registerOrUpdateGaugeSample("apollo_client_namespace_item_num", tags, 12.0);
+
+    // The application registers its SDK afterwards.
+    InMemoryMetricReader lateReader = InMemoryMetricReader.create();
+    SdkMeterProvider lateProvider =
+        SdkMeterProvider.builder().registerMetricReader(lateReader).build();
+    OpenTelemetrySdk.builder().setMeterProvider(lateProvider).buildAndRegisterGlobal();
+
+    try {
+      // The periodic export reconciles the cached values with the registered gauges. No further
+      // gauge update happens, so this is the only chance to create the observable gauge.
+      earlyExporter.updateMetricsData();
+
+      assertEquals("the cached gauge must be exported after the SDK was registered", 1,
+          gaugePointCount(lateReader, "apollo_client_namespace_item_num"));
+      assertEquals(12.0, gaugeValue(lateReader, "apollo_client_namespace_item_num"), 0.0001);
+    } finally {
+      GlobalOpenTelemetry.resetForTest();
+      lateProvider.close();
+    }
+  }
+
   private int gaugePointCount(InMemoryMetricReader metricReader, String metricName) {
     int count = 0;
     for (MetricData md : metricReader.collectAllMetrics()) {
