@@ -134,19 +134,67 @@ public class OpenTelemetryApolloClientMetricsExporter extends AbstractApolloClie
           name);
       return;
     }
-    // Register the observable gauge if not already registered. Its callback reports the cached
-    // values on every collection, so no further action is needed when the gauge already exists.
+    registerGauge(meter, name);
+
+    if (logger.isDebugEnabled()) {
+      logger.debug("Updated OpenTelemetry gauge '{}' with value: {}, tags: {}", name, value, tags);
+    }
+  }
+
+  /**
+   * Creates the observable gauge for the given metric name if it does not exist yet. The
+   * registration is idempotent, so calling it repeatedly for the same name is a no-op.
+   */
+  private void registerGauge(Meter meter, String name) {
+    // A null gauge is not expected from the OpenTelemetry API, but be defensive so that a
+    // failure here does not break the metrics collection.
     gaugeMap.computeIfAbsent(name, key -> {
       ObservableDoubleGauge gauge =
           meter.gaugeBuilder(key).setDescription("Apollo gauge metrics").setUnit(GAUGE_UNIT)
               .buildWithCallback(measurement -> reportGaugeValues(measurement, key));
-      // A null gauge is not expected from the OpenTelemetry API, but be defensive so that a
-      // failure here does not break the metrics collection.
       return gauge != null ? gauge : NOOP_OBSERVABLE_GAUGE;
     });
+  }
 
-    if (logger.isDebugEnabled()) {
-      logger.debug("Updated OpenTelemetry gauge '{}' with value: {}, tags: {}", name, value, tags);
+  /**
+   * Reconciles the cached gauge values with the registered observable gauges.
+   *
+   * <p>A gauge value that was recorded before the OpenTelemetry SDK was registered is cached but
+   * cannot be exported yet, because no meter is available at that point. Without this
+   * reconciliation the observable gauge would only be created once the very same metric name was
+   * updated again, and the cached value would stay invisible until then. This method is called from
+   * the periodic export so that the gauges are created as soon as an SDK becomes available.
+   */
+  private void reconcilePendingGauges() {
+    Meter meter = getMeter();
+    if (meter == null) {
+      return;
+    }
+    for (String name : cachedGaugeNames()) {
+      registerGauge(meter, name);
+    }
+  }
+
+  /**
+   * Collects the distinct metric names of all cached gauge values.
+   */
+  private java.util.Set<String> cachedGaugeNames() {
+    java.util.Set<String> names = new java.util.HashSet<>();
+    for (SeriesKey series : gaugeValues.keySet()) {
+      names.add(series.name);
+    }
+    return names;
+  }
+
+  /**
+   * Called by the periodic export before the listeners are processed, so that gauges which were
+   * cached before the OpenTelemetry SDK became available are registered and exported.
+   */
+  @Override
+  protected void updateMetricsData() {
+    reconcilePendingGauges();
+    if (listeners != null) {
+      super.updateMetricsData();
     }
   }
 
