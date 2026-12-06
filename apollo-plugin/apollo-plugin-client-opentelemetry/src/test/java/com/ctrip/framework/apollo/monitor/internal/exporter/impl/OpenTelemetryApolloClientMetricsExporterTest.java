@@ -1,0 +1,234 @@
+/*
+ * Copyright 2022 Apollo Authors
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ */
+package com.ctrip.framework.apollo.monitor.internal.exporter.impl;
+
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
+import static org.mockito.Mockito.any;
+import static org.mockito.Mockito.anyString;
+import static org.mockito.Mockito.eq;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+import io.opentelemetry.api.GlobalOpenTelemetry;
+import io.opentelemetry.api.OpenTelemetry;
+import io.opentelemetry.api.metrics.Meter;
+import io.opentelemetry.api.metrics.MeterProvider;
+import org.junit.After;
+import org.junit.Before;
+import org.junit.Test;
+import org.mockito.MockedStatic;
+
+import java.util.HashMap;
+import java.util.Map;
+
+public class OpenTelemetryApolloClientMetricsExporterTest {
+
+  private OpenTelemetryApolloClientMetricsExporter exporter;
+  private MockedStatic<GlobalOpenTelemetry> globalOpenTelemetryMock;
+  private OpenTelemetry openTelemetry;
+  private MeterProvider meterProvider;
+  private io.opentelemetry.api.metrics.MeterBuilder meterBuilder;
+  private Meter meter;
+
+  @Before
+  public void setUp() {
+    // Mock GlobalOpenTelemetry
+    globalOpenTelemetryMock = mockStatic(GlobalOpenTelemetry.class);
+    openTelemetry = mock(OpenTelemetry.class);
+    meterProvider = mock(MeterProvider.class);
+    meterBuilder = mock(io.opentelemetry.api.metrics.MeterBuilder.class);
+    meter = mock(Meter.class);
+
+    when(GlobalOpenTelemetry.getOrNoop()).thenReturn(openTelemetry);
+    when(openTelemetry.getMeterProvider()).thenReturn(meterProvider);
+    when(meterProvider.meterBuilder("apollo-client")).thenReturn(meterBuilder);
+    when(meterBuilder.build()).thenReturn(meter);
+
+    exporter = new OpenTelemetryApolloClientMetricsExporter();
+    exporter.doInit();
+  }
+
+  @After
+  public void tearDown() {
+    if (globalOpenTelemetryMock != null) {
+      globalOpenTelemetryMock.close();
+    }
+  }
+
+  @Test
+  public void testIsSupport() {
+    assertTrue(exporter.isSupport("opentelemetry"));
+    assertFalse(exporter.isSupport("prometheus"));
+    assertFalse(exporter.isSupport("other"));
+  }
+
+  @Test
+  public void testDoInitDoesNotClaimGlobalSlot() {
+    // The exporter must never call GlobalOpenTelemetry.get(), which claims the global slot and
+    // registers a no-op global as a side effect.
+    verify(meterProvider, org.mockito.Mockito.never()).meterBuilder(anyString());
+  }
+
+  @Test
+  public void testRegisterOrUpdateCounterSample() {
+    String name = "test_counter";
+    Map<String, String> tags = new HashMap<>();
+    tags.put("namespace", "application");
+    tags.put("cluster", "default");
+
+    // Mock counter builder
+    io.opentelemetry.api.metrics.LongCounterBuilder counterBuilder =
+        mock(io.opentelemetry.api.metrics.LongCounterBuilder.class);
+    io.opentelemetry.api.metrics.DoubleCounterBuilder doubleCounterBuilder =
+        mock(io.opentelemetry.api.metrics.DoubleCounterBuilder.class);
+    io.opentelemetry.api.metrics.DoubleCounter counter =
+        mock(io.opentelemetry.api.metrics.DoubleCounter.class);
+
+    when(meter.counterBuilder(name)).thenReturn(counterBuilder);
+    when(counterBuilder.setDescription("Apollo counter metrics")).thenReturn(counterBuilder);
+    when(counterBuilder.setUnit("1")).thenReturn(counterBuilder);
+    when(counterBuilder.ofDoubles()).thenReturn(doubleCounterBuilder);
+    when(doubleCounterBuilder.build()).thenReturn(counter);
+
+    // This will create the counter on first call
+    exporter.registerOrUpdateCounterSample(name, tags, 1.0);
+
+    // Verify counter was created and value recorded
+    verify(meter).counterBuilder(name);
+    verify(counter).add(eq(1.0), any());
+  }
+
+  @Test
+  public void testRegisterOrUpdateGaugeSample() {
+    String name = "test_gauge";
+    Map<String, String> tags = new HashMap<>();
+    tags.put("namespace", "application");
+    tags.put("cluster", "default");
+
+    // Mock observable gauge builder. The returned ObservableDoubleGauge cannot be mocked, but the
+    // exporter only stores it, so a null return value is enough for this unit test.
+    io.opentelemetry.api.metrics.DoubleGaugeBuilder gaugeBuilder =
+        mock(io.opentelemetry.api.metrics.DoubleGaugeBuilder.class);
+
+    when(meter.gaugeBuilder(name)).thenReturn(gaugeBuilder);
+    when(gaugeBuilder.setDescription("Apollo gauge metrics")).thenReturn(gaugeBuilder);
+    when(gaugeBuilder.setUnit("1")).thenReturn(gaugeBuilder);
+    when(gaugeBuilder.buildWithCallback(any())).thenReturn(null);
+
+    // This will create the observable gauge on first call
+    exporter.registerOrUpdateGaugeSample(name, tags, 3.14);
+
+    // Verify the observable gauge was created
+    verify(meter).gaugeBuilder(name);
+    verify(gaugeBuilder).buildWithCallback(any());
+  }
+
+  @Test
+  public void testResponse() {
+    String response = exporter.response();
+    assertTrue(response.contains("OpenTelemetry metrics exporter status"));
+    assertTrue(response.contains("Counters: 0"));
+    assertTrue(response.contains("Gauges: 0"));
+    assertTrue(response.contains("Meter: apollo-client"));
+  }
+
+  @Test
+  public void testResponseWithMetrics() {
+    // Register some metrics first
+    Map<String, String> tags = new HashMap<>();
+    tags.put("test", "value");
+
+    // Mock counter creation
+    io.opentelemetry.api.metrics.LongCounterBuilder counterBuilder =
+        mock(io.opentelemetry.api.metrics.LongCounterBuilder.class);
+    io.opentelemetry.api.metrics.DoubleCounterBuilder doubleCounterBuilder =
+        mock(io.opentelemetry.api.metrics.DoubleCounterBuilder.class);
+    io.opentelemetry.api.metrics.DoubleCounter counter =
+        mock(io.opentelemetry.api.metrics.DoubleCounter.class);
+    when(meter.counterBuilder("test_counter")).thenReturn(counterBuilder);
+    when(counterBuilder.setDescription(anyString())).thenReturn(counterBuilder);
+    when(counterBuilder.setUnit(anyString())).thenReturn(counterBuilder);
+    when(counterBuilder.ofDoubles()).thenReturn(doubleCounterBuilder);
+    when(doubleCounterBuilder.build()).thenReturn(counter);
+
+    // Mock observable gauge creation
+    io.opentelemetry.api.metrics.DoubleGaugeBuilder gaugeBuilder =
+        mock(io.opentelemetry.api.metrics.DoubleGaugeBuilder.class);
+    when(meter.gaugeBuilder("test_gauge")).thenReturn(gaugeBuilder);
+    when(gaugeBuilder.setDescription(anyString())).thenReturn(gaugeBuilder);
+    when(gaugeBuilder.setUnit(anyString())).thenReturn(gaugeBuilder);
+    when(gaugeBuilder.buildWithCallback(any())).thenReturn(null);
+
+    exporter.registerOrUpdateCounterSample("test_counter", tags, 1.0);
+    exporter.registerOrUpdateGaugeSample("test_gauge", tags, 2.0);
+
+    String response = exporter.response();
+    assertTrue(response.contains("Counters: 1"));
+    assertTrue(response.contains("Gauges: 1"));
+  }
+
+  @Test
+  public void testGaugeSampleIsSkippedWhenNoSdkRegistered() {
+    // No OpenTelemetry SDK registered: the exporter must not fail, it just skips the export.
+    globalOpenTelemetryMock.when(GlobalOpenTelemetry::getOrNoop).thenReturn(OpenTelemetry.noop());
+
+    Map<String, String> tags = new HashMap<>();
+    tags.put("namespace", "application");
+    exporter.registerOrUpdateGaugeSample("test_gauge", tags, 1.0);
+    exporter.registerOrUpdateCounterSample("test_counter", tags, 1.0);
+
+    // The status must report that no meter is available.
+    assertTrue(exporter.response().contains("Meter: not initialized"));
+  }
+
+  @Test
+  public void testNullAndEmptyTagsAfterInitialization() {
+    // The exporter is initialized in setUp(), so these calls go through the real code path with
+    // null and empty attribute maps.
+    io.opentelemetry.api.metrics.DoubleGaugeBuilder gaugeBuilder =
+        mock(io.opentelemetry.api.metrics.DoubleGaugeBuilder.class);
+    when(meter.gaugeBuilder("test_gauge")).thenReturn(gaugeBuilder);
+    when(gaugeBuilder.setDescription(anyString())).thenReturn(gaugeBuilder);
+    when(gaugeBuilder.setUnit(anyString())).thenReturn(gaugeBuilder);
+    when(gaugeBuilder.buildWithCallback(any())).thenReturn(null);
+
+    io.opentelemetry.api.metrics.LongCounterBuilder counterBuilder =
+        mock(io.opentelemetry.api.metrics.LongCounterBuilder.class);
+    io.opentelemetry.api.metrics.DoubleCounterBuilder doubleCounterBuilder =
+        mock(io.opentelemetry.api.metrics.DoubleCounterBuilder.class);
+    io.opentelemetry.api.metrics.DoubleCounter counter =
+        mock(io.opentelemetry.api.metrics.DoubleCounter.class);
+    when(meter.counterBuilder("test_counter")).thenReturn(counterBuilder);
+    when(counterBuilder.setDescription(anyString())).thenReturn(counterBuilder);
+    when(counterBuilder.setUnit(anyString())).thenReturn(counterBuilder);
+    when(counterBuilder.ofDoubles()).thenReturn(doubleCounterBuilder);
+    when(doubleCounterBuilder.build()).thenReturn(counter);
+
+    exporter.registerOrUpdateCounterSample("test_counter", null, 1.0);
+    exporter.registerOrUpdateCounterSample("test_counter", new HashMap<>(), 1.0);
+    exporter.registerOrUpdateGaugeSample("test_gauge", null, 1.0);
+    exporter.registerOrUpdateGaugeSample("test_gauge", new HashMap<>(), 1.0);
+
+    verify(meter).counterBuilder("test_counter");
+    verify(meter).gaugeBuilder("test_gauge");
+    // The counter must have been recorded for both the null and the empty tag map.
+    verify(counter, org.mockito.Mockito.times(2)).add(eq(1.0), any());
+  }
+}
