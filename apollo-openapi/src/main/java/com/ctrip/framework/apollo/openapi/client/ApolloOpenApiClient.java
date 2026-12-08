@@ -38,6 +38,7 @@ import org.apache.http.impl.client.HttpClients;
 import org.apache.http.message.BasicHeader;
 
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 
 /**
  * This class contains collections of methods to access Apollo Open Api.
@@ -62,11 +63,8 @@ public class ApolloOpenApiClient {
       int retryCount, IdempotentHttpMethod[] idempotentHttpMethods) {
     this.portalUrl = portalUrl;
     this.token = token;
-    CloseableHttpClient client = HttpClients.custom().setDefaultRequestConfig(requestConfig)
-        .setRetryHandler(retryCount > 0
-            ? new ApolloStandardHttpRequestRetryHandler(retryCount, idempotentHttpMethods)
-            : null)
-        .setDefaultHeaders(Lists.newArrayList(new BasicHeader("Authorization", token))).build();
+    CloseableHttpClient client =
+        createHttpClient(token, requestConfig, retryCount, idempotentHttpMethods);
 
     String baseUrl = this.portalUrl + ApolloOpenApiConstants.OPEN_API_V1_PREFIX;
     appService = new AppOpenApiService(client, baseUrl, GSON);
@@ -76,6 +74,28 @@ public class ApolloOpenApiClient {
     releaseService = new ReleaseOpenApiService(client, baseUrl, GSON);
     organizationOpenService = new OrganizationOpenApiService(client, baseUrl, GSON);
     instanceService = new InstanceOpenApiService(client, baseUrl, GSON);
+  }
+
+  /**
+   * OpenAPI authenticates with the Authorization header. The default cookie store would keep a
+   * load balancer sticky cookie for the life of the process and pin every call to one Portal node.
+   * Cookies are disabled, and pooled connections expire so new connections can be balanced again.
+   */
+  private static CloseableHttpClient createHttpClient(String token, RequestConfig requestConfig,
+      int retryCount, IdempotentHttpMethod[] idempotentHttpMethods) {
+    return HttpClients.custom().setDefaultRequestConfig(requestConfig)
+        .setRetryHandler(retryCount > 0
+            ? new ApolloStandardHttpRequestRetryHandler(retryCount, idempotentHttpMethods)
+            : null)
+        .setDefaultHeaders(Lists.newArrayList(new BasicHeader("Authorization", token)))
+        .disableCookieManagement()
+        .setConnectionTimeToLive(ApolloOpenApiConstants.CONNECTION_TIME_TO_LIVE_SECONDS,
+            TimeUnit.SECONDS)
+        .evictIdleConnections(ApolloOpenApiConstants.IDLE_CONNECTION_EVICT_SECONDS,
+            TimeUnit.SECONDS)
+        .evictExpiredConnections()
+        .setMaxConnPerRoute(ApolloOpenApiConstants.MAX_CONNECTIONS_PER_ROUTE)
+        .setMaxConnTotal(ApolloOpenApiConstants.MAX_CONNECTIONS_TOTAL).build();
   }
 
   public void createApp(OpenCreateAppDTO req) {
