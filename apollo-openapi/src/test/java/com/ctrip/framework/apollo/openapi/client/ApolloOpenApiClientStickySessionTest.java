@@ -60,8 +60,8 @@ public class ApolloOpenApiClientStickySessionTest {
   @Test
   public void doesNotReplayLoadBalancerStickyCookie() {
     String portalUrl = "http://127.0.0.1:" + server.getAddress().getPort();
-    ApolloOpenApiClient client = ApolloOpenApiClient.newBuilder().withPortalUrl(portalUrl)
-        .withToken("token").build();
+    ApolloOpenApiClient client =
+        ApolloOpenApiClient.newBuilder().withPortalUrl(portalUrl).withToken("token").build();
 
     client.getAllApps();
     client.getAllApps();
