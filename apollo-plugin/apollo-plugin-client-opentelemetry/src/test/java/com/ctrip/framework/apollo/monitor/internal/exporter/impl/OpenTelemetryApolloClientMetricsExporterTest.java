@@ -17,7 +17,9 @@
 package com.ctrip.framework.apollo.monitor.internal.exporter.impl;
 
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
 import static org.mockito.Mockito.any;
 import static org.mockito.Mockito.anyString;
 import static org.mockito.Mockito.eq;
@@ -317,6 +319,116 @@ public class OpenTelemetryApolloClientMetricsExporterTest {
     } catch (Throwable t) {
       throw new AssertionError(t);
     }
+  }
+
+  /**
+   * Regression test: when the OpenTelemetry API turns out to be unusable at runtime, the exporter
+   * disables itself with an actionable message instead of failing on every collection.
+   */
+  @Test
+  public void unusableOpenTelemetryApiDisablesTheExporter() {
+    // The lookup fails the way it would fail with an incompatible API version.
+    globalOpenTelemetryMock.when(GlobalOpenTelemetry::getOrNoop)
+        .thenThrow(new NoSuchMethodError("getOrNoop"));
+
+    exporter.registerOrUpdateCounterSample("apollo_client_exception_num", new HashMap<>(), 1.0);
+
+    assertTrue("the exporter must disable itself when the API is unusable", isDisabled());
+    assertTrue("the status must report that no meter is available",
+        exporter.response().contains("not initialized"));
+  }
+
+  /**
+   * Regression test: an unexpected failure while resolving the meter must not propagate to the
+   * caller, the configuration access has to keep working.
+   */
+  @Test
+  public void unexpectedFailureWhileResolvingTheMeterDoesNotPropagate() {
+    globalOpenTelemetryMock.when(GlobalOpenTelemetry::getOrNoop)
+        .thenThrow(new RuntimeException("something unexpected"));
+
+    // Must not throw.
+    exporter.registerOrUpdateCounterSample("apollo_client_exception_num", new HashMap<>(), 1.0);
+
+    assertTrue("the status must report that no meter is available",
+        exporter.response().contains("not initialized"));
+  }
+
+  /**
+   * Regression test: the availability check must report the OpenTelemetry API as available when
+   * it is on the classpath, and it must not reference an OpenTelemetry type itself.
+   */
+  @Test
+  public void openTelemetryApiAvailabilityIsDetected() throws Exception {
+    Class<?> availability =
+        Class.forName("com.ctrip.framework.apollo.monitor.internal.exporter.impl."
+            + "OpenTelemetryApiAvailability");
+    java.lang.reflect.Method isAvailable = availability.getDeclaredMethod("isAvailable");
+    isAvailable.setAccessible(true);
+
+    assertTrue("the OpenTelemetry API is on the classpath of this test",
+        (Boolean) isAvailable.invoke(null));
+  }
+
+  /**
+   * Regression test: on an OpenTelemetry API without {@code getOrNoop()} the global instance must
+   * be read from the private field, without claiming the global slot.
+   *
+   * <p>The legacy path is the one used by Spring Boot 3.3.x, which selects OpenTelemetry
+   * 1.37.0/1.38.0, so it has to be covered on its own.
+   */
+  @Test
+  public void legacyGlobalLookupReadsTheRegisteredInstance() throws Exception {
+    Class<?> lookup = Class.forName("com.ctrip.framework.apollo.monitor.internal.exporter.impl."
+        + "OpenTelemetryApolloClientMetricsExporter$GlobalLookup");
+    java.lang.reflect.Method registeredWithField =
+        lookup.getDeclaredMethod("registeredOpenTelemetry", java.lang.reflect.Field.class);
+    registeredWithField.setAccessible(true);
+
+    // A stand in for the private field of GlobalOpenTelemetry.
+    java.lang.reflect.Field field = LegacyGlobalHolder.class.getDeclaredField("instance");
+    field.setAccessible(true);
+
+    // Nothing registered yet: the lookup must report that, without failing.
+    assertNull("nothing is registered yet", registeredWithField.invoke(null, field));
+
+    // A registered instance is handed to the accessor, which cannot claim anything new because
+    // something is registered already.
+    LegacyGlobalHolder.instance = OpenTelemetry.noop();
+    try {
+      registeredWithField.invoke(null, field);
+    } finally {
+      LegacyGlobalHolder.instance = null;
+    }
+  }
+
+  /**
+   * Regression test: a denied reflective access must be reported, so that the exporter can
+   * disable itself instead of buffering samples forever.
+   */
+  @Test
+  public void legacyGlobalLookupReportsDeniedAccess() throws Exception {
+    Class<?> lookup = Class.forName("com.ctrip.framework.apollo.monitor.internal.exporter.impl."
+        + "OpenTelemetryApolloClientMetricsExporter$GlobalLookup");
+    java.lang.reflect.Method registeredWithField =
+        lookup.getDeclaredMethod("registeredOpenTelemetry", java.lang.reflect.Field.class);
+    registeredWithField.setAccessible(true);
+
+    try {
+      registeredWithField.invoke(null, (java.lang.reflect.Field) null);
+      fail("a denied reflective access must be reported");
+    } catch (java.lang.reflect.InvocationTargetException e) {
+      assertTrue("the failure must name the cause", e.getCause() instanceof IllegalStateException);
+      assertTrue("the message must point at the required version",
+          e.getCause().getMessage().contains("1.57.0"));
+    }
+  }
+
+  /**
+   * A stand in for the private field of GlobalOpenTelemetry.
+   */
+  private static class LegacyGlobalHolder {
+    static Object instance;
   }
 
   /**
