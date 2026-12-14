@@ -19,6 +19,7 @@ package com.ctrip.framework.apollo.monitor.internal.exporter.impl;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
 
 import org.junit.Before;
 import org.junit.Test;
@@ -104,5 +105,76 @@ public class SimpleOpenTelemetryApolloClientMetricsExporterTest {
 
     String response = exporter.response();
     assertTrue(response.contains("OpenTelemetry metrics exporter status"));
+  }
+
+  /**
+   * Regression test: the exporter must stay loadable and instantiable when the OpenTelemetry API is
+   * absent from the classpath.
+   *
+   * <p>The exporter factory instantiates every exporter returned by {@code ServiceLoader} before it
+   * checks {@code isSupport} against the configured external type. When the Prometheus exporter is
+   * selected, no OpenTelemetry API is on the classpath, so class initialization must not touch any
+   * {@code io.opentelemetry} type. A static field of an OpenTelemetry metric type would break this,
+   * because its initialization forces the type to be loaded.
+   */
+  @Test
+  public void exporterLoadsWithoutTheOpenTelemetryApi() throws Exception {
+    final String exporterName = "com.ctrip.framework.apollo.monitor.internal.exporter.impl."
+        + "OpenTelemetryApolloClientMetricsExporter";
+
+    ClassLoader withoutOpenTelemetry = new ClassLoader(getClass().getClassLoader()) {
+      @Override
+      protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+        if (name.startsWith("io.opentelemetry.")) {
+          throw new ClassNotFoundException(name);
+        }
+        if (!exporterName.equals(name)) {
+          return super.loadClass(name, resolve);
+        }
+        // Child-first for the exporter itself, otherwise the parent loader (which already has the
+        // class) would be consulted first and no isolated copy would be defined.
+        synchronized (getClassLoadingLock(name)) {
+          Class<?> loaded = findLoadedClass(name);
+          if (loaded == null) {
+            byte[] bytes;
+            try (java.io.InputStream in = getClass().getClassLoader()
+                .getResourceAsStream(name.replace('.', '/') + ".class")) {
+              if (in == null) {
+                throw new ClassNotFoundException(name);
+              }
+              bytes = in.readAllBytes();
+            } catch (java.io.IOException e) {
+              throw new ClassNotFoundException(name, e);
+            }
+            loaded = defineClass(name, bytes, 0, bytes.length);
+          }
+          if (resolve) {
+            resolveClass(loaded);
+          }
+          return loaded;
+        }
+      }
+    };
+
+    // Sanity check: the isolated loader really does hide the OpenTelemetry API.
+    try {
+      Class.forName("io.opentelemetry.api.metrics.ObservableDoubleGauge", false,
+          withoutOpenTelemetry);
+      fail("the isolated loader is expected to hide the OpenTelemetry API");
+    } catch (ClassNotFoundException expected) {
+      // expected
+    }
+
+    Class<?> exporterClass = Class.forName(exporterName, true, withoutOpenTelemetry);
+    assertTrue("the exporter must be defined by the isolated loader",
+        exporterClass.getClassLoader() == withoutOpenTelemetry);
+
+    Object instance = exporterClass.getDeclaredConstructor().newInstance();
+
+    java.lang.reflect.Method isSupport = exporterClass.getMethod("isSupport", String.class);
+    assertTrue("isSupport must work without the OpenTelemetry API",
+        (Boolean) isSupport.invoke(instance, "opentelemetry"));
+    assertFalse("another exporter must not be claimed",
+        (Boolean) isSupport.invoke(instance, "prometheus"));
   }
 }

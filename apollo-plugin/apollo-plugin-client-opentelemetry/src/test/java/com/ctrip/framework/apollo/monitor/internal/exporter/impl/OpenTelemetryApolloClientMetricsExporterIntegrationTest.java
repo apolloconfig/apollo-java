@@ -16,16 +16,23 @@
  */
 package com.ctrip.framework.apollo.monitor.internal.exporter.impl;
 
+import static com.ctrip.framework.apollo.monitor.internal.ApolloClientMonitorConstant.THROWABLE;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 
+import com.ctrip.framework.apollo.exceptions.ApolloConfigException;
+import com.ctrip.framework.apollo.monitor.internal.event.ApolloClientMonitorEvent;
+import com.ctrip.framework.apollo.monitor.internal.listener.ApolloClientMonitorEventListener;
+import com.ctrip.framework.apollo.monitor.internal.listener.impl.DefaultApolloClientExceptionApi;
+import com.ctrip.framework.apollo.util.ConfigUtil;
 import io.opentelemetry.api.GlobalOpenTelemetry;
 import io.opentelemetry.sdk.OpenTelemetrySdk;
 import io.opentelemetry.sdk.metrics.SdkMeterProvider;
 import io.opentelemetry.sdk.metrics.data.MetricData;
 import io.opentelemetry.sdk.testing.exporter.InMemoryMetricReader;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
 import org.junit.After;
@@ -183,15 +190,27 @@ public class OpenTelemetryApolloClientMetricsExporterIntegrationTest {
     earlyExporter.doInit();
 
     // The application registers its SDK afterwards. This must not fail.
-    SdkMeterProvider lateProvider = SdkMeterProvider.builder().build();
+    InMemoryMetricReader lateReader = InMemoryMetricReader.create();
+    SdkMeterProvider lateProvider =
+        SdkMeterProvider.builder().registerMetricReader(lateReader).build();
     OpenTelemetrySdk.builder().setMeterProvider(lateProvider).buildAndRegisterGlobal();
 
-    Map<String, String> tags = new HashMap<>();
-    tags.put("namespace", "application");
-    earlyExporter.registerOrUpdateCounterSample("apollo_client_exception_num", tags, 4.0);
+    try {
+      Map<String, String> tags = new HashMap<>();
+      tags.put("namespace", "application");
+      earlyExporter.registerOrUpdateCounterSample("apollo_client_exception_num", tags, 4.0);
 
-    assertTrue("exporter should report a meter once the SDK is registered",
-        earlyExporter.response().contains("Meter: apollo-client"));
+      assertTrue("exporter should report a meter once the SDK is registered",
+          earlyExporter.response().contains("Meter: apollo-client"));
+
+      // The counter must actually reach the SDK, not just be reported as registered.
+      assertEquals("the counter must be exported once the SDK is registered", 1,
+          counterPointCount(lateReader, "apollo_client_exception_num"));
+      assertEquals(4.0, counterValue(lateReader, "apollo_client_exception_num"), 0.0001);
+    } finally {
+      GlobalOpenTelemetry.resetForTest();
+      lateProvider.close();
+    }
   }
 
   @Test
@@ -250,6 +269,98 @@ public class OpenTelemetryApolloClientMetricsExporterIntegrationTest {
       GlobalOpenTelemetry.resetForTest();
       lateProvider.close();
     }
+  }
+
+  /**
+   * Regression test for the startup counter loss reported in review.
+   *
+   * <p>The listener resets its own counter as soon as the sample is handed over to the exporter.
+   * When no meter is available at that moment, the sample must be buffered instead of dropped,
+   * otherwise the value is lost permanently.
+   *
+   * <p>The reported sequence is: three exceptions before the SDK is registered, one early
+   * collection, then one more exception. The exported counter must be four, not one.
+   */
+  @Test
+  public void counterSamplesRecordedBeforeSdkRegistrationAreNotLost() {
+    GlobalOpenTelemetry.resetForTest();
+
+    // Apollo starts first, no SDK registered yet.
+    TestableExporter earlyExporter = new TestableExporter();
+    earlyExporter.doInit();
+
+    // The real exception listener owns the counter and resets it when the sample is handed over.
+    DefaultApolloClientExceptionApi exceptionListener =
+        new DefaultApolloClientExceptionApi(new ConfigUtil());
+
+    // Three exceptions before the SDK is registered.
+    for (int i = 0; i < 3; i++) {
+      exceptionListener.collect(exceptionEvent());
+    }
+
+    // The early collection happens while no meter is available. The listener resets its counter
+    // when the sample is handed over, so the three exceptions would be lost here.
+    earlyExporter.collectFrom(exceptionListener);
+
+    // The application registers its SDK afterwards.
+    InMemoryMetricReader lateReader = InMemoryMetricReader.create();
+    SdkMeterProvider lateProvider =
+        SdkMeterProvider.builder().registerMetricReader(lateReader).build();
+    OpenTelemetrySdk.builder().setMeterProvider(lateProvider).buildAndRegisterGlobal();
+
+    try {
+      // The periodic export flushes the buffered samples now that a meter is available.
+      earlyExporter.collectFrom(exceptionListener);
+
+      // One more exception after the SDK is available.
+      exceptionListener.collect(exceptionEvent());
+      earlyExporter.collectFrom(exceptionListener);
+
+      assertEquals("no counter sample may be lost during startup", 1,
+          counterPointCount(lateReader, "apollo_client_exception_num"));
+      assertEquals("three buffered exceptions plus the later one must total four", 4.0,
+          counterValue(lateReader, "apollo_client_exception_num"), 0.0001);
+    } finally {
+      GlobalOpenTelemetry.resetForTest();
+      lateProvider.close();
+    }
+  }
+
+  private ApolloClientMonitorEvent exceptionEvent() {
+    ApolloConfigException exception = new ApolloConfigException("test exception");
+    return new ApolloClientMonitorEvent("exception", "exception",
+        Collections.singletonMap(THROWABLE, exception));
+  }
+
+  /**
+   * Exposes the periodic collection so that a test can drive it without starting the scheduler.
+   */
+  private static class TestableExporter extends OpenTelemetryApolloClientMetricsExporter {
+
+    void collectFrom(ApolloClientMonitorEventListener listener) {
+      this.listeners = Collections.singletonList(listener);
+      updateMetricsData();
+    }
+  }
+
+  private int counterPointCount(InMemoryMetricReader metricReader, String metricName) {
+    int count = 0;
+    for (MetricData md : metricReader.collectAllMetrics()) {
+      if (metricName.equals(md.getName())) {
+        count += md.getDoubleSumData().getPoints().size();
+      }
+    }
+    return count;
+  }
+
+  private double counterValue(InMemoryMetricReader metricReader, String metricName) {
+    for (MetricData md : metricReader.collectAllMetrics()) {
+      if (metricName.equals(md.getName())) {
+        return md.getDoubleSumData().getPoints().stream().findFirst()
+            .orElseThrow(() -> new AssertionError("No counter point for " + metricName)).getValue();
+      }
+    }
+    throw new AssertionError("No metric data for " + metricName);
   }
 
   private int gaugePointCount(InMemoryMetricReader metricReader, String metricName) {

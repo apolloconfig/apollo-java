@@ -40,6 +40,18 @@ import java.util.Map;
 
 public class OpenTelemetryApolloClientMetricsExporterTest {
 
+  /**
+   * A real observable gauge stand-in. Mockito cannot mock {@code ObservableDoubleGauge}, and the
+   * exporter only stores the instance, so a plain implementation is enough here.
+   */
+  private static final io.opentelemetry.api.metrics.ObservableDoubleGauge REAL_GAUGE =
+      new io.opentelemetry.api.metrics.ObservableDoubleGauge() {
+        @Override
+        public void close() {
+          // nothing to close
+        }
+      };
+
   private OpenTelemetryApolloClientMetricsExporter exporter;
   private MockedStatic<GlobalOpenTelemetry> globalOpenTelemetryMock;
   private OpenTelemetry openTelemetry;
@@ -130,7 +142,7 @@ public class OpenTelemetryApolloClientMetricsExporterTest {
     when(meter.gaugeBuilder(name)).thenReturn(gaugeBuilder);
     when(gaugeBuilder.setDescription("Apollo gauge metrics")).thenReturn(gaugeBuilder);
     when(gaugeBuilder.setUnit("1")).thenReturn(gaugeBuilder);
-    when(gaugeBuilder.buildWithCallback(any())).thenReturn(null);
+    when(gaugeBuilder.buildWithCallback(any())).thenReturn(REAL_GAUGE);
 
     // This will create the observable gauge on first call
     exporter.registerOrUpdateGaugeSample(name, tags, 3.14);
@@ -174,7 +186,7 @@ public class OpenTelemetryApolloClientMetricsExporterTest {
     when(meter.gaugeBuilder("test_gauge")).thenReturn(gaugeBuilder);
     when(gaugeBuilder.setDescription(anyString())).thenReturn(gaugeBuilder);
     when(gaugeBuilder.setUnit(anyString())).thenReturn(gaugeBuilder);
-    when(gaugeBuilder.buildWithCallback(any())).thenReturn(null);
+    when(gaugeBuilder.buildWithCallback(any())).thenReturn(REAL_GAUGE);
 
     exporter.registerOrUpdateCounterSample("test_counter", tags, 1.0);
     exporter.registerOrUpdateGaugeSample("test_gauge", tags, 2.0);
@@ -207,7 +219,7 @@ public class OpenTelemetryApolloClientMetricsExporterTest {
     when(meter.gaugeBuilder("test_gauge")).thenReturn(gaugeBuilder);
     when(gaugeBuilder.setDescription(anyString())).thenReturn(gaugeBuilder);
     when(gaugeBuilder.setUnit(anyString())).thenReturn(gaugeBuilder);
-    when(gaugeBuilder.buildWithCallback(any())).thenReturn(null);
+    when(gaugeBuilder.buildWithCallback(any())).thenReturn(REAL_GAUGE);
 
     io.opentelemetry.api.metrics.LongCounterBuilder counterBuilder =
         mock(io.opentelemetry.api.metrics.LongCounterBuilder.class);
@@ -230,5 +242,77 @@ public class OpenTelemetryApolloClientMetricsExporterTest {
     verify(meter).gaugeBuilder("test_gauge");
     // The counter must have been recorded for both the null and the empty tag map.
     verify(counter, org.mockito.Mockito.times(2)).add(eq(1.0), any());
+  }
+
+  /**
+   * Regression test: counter deltas recorded while no meter is available must not be lost.
+   *
+   * <p>The listener resets its own counter to zero when the sample is handed over, so discarding
+   * the value because no meter exists yet would drop it permanently. Three startup exceptions
+   * followed by one after the SDK is registered must therefore export four, not one.
+   */
+  @Test
+  public void bufferedCounterDeltasAreFlushedOnceTheSdkIsRegistered() {
+    String name = "apollo_client_exception_num";
+    Map<String, String> tags = new HashMap<>();
+    tags.put("namespace", "application");
+
+    // No SDK registered yet: the deltas can only be buffered.
+    globalOpenTelemetryMock.when(GlobalOpenTelemetry::getOrNoop).thenReturn(OpenTelemetry.noop());
+    exporter.registerOrUpdateCounterSample(name, tags, 1.0);
+    exporter.registerOrUpdateCounterSample(name, tags, 2.0);
+    exporter.registerOrUpdateCounterSample(name, tags, 3.0);
+
+    // The application registers its SDK afterwards.
+    globalOpenTelemetryMock.when(GlobalOpenTelemetry::getOrNoop).thenReturn(openTelemetry);
+
+    io.opentelemetry.api.metrics.LongCounterBuilder counterBuilder =
+        mock(io.opentelemetry.api.metrics.LongCounterBuilder.class);
+    io.opentelemetry.api.metrics.DoubleCounterBuilder doubleCounterBuilder =
+        mock(io.opentelemetry.api.metrics.DoubleCounterBuilder.class);
+    io.opentelemetry.api.metrics.DoubleCounter counter =
+        mock(io.opentelemetry.api.metrics.DoubleCounter.class);
+    when(meter.counterBuilder(name)).thenReturn(counterBuilder);
+    when(counterBuilder.setDescription(anyString())).thenReturn(counterBuilder);
+    when(counterBuilder.setUnit(anyString())).thenReturn(counterBuilder);
+    when(counterBuilder.ofDoubles()).thenReturn(doubleCounterBuilder);
+    when(doubleCounterBuilder.build()).thenReturn(counter);
+
+    // The periodic export flushes the buffered deltas: 1 + 2 + 3 = 6.
+    exporter.updateMetricsData();
+    verify(counter).add(eq(6.0), any());
+
+    // A later sample goes through directly and is added on top of the buffered total.
+    exporter.registerOrUpdateCounterSample(name, tags, 4.0);
+    verify(counter).add(eq(4.0), any());
+  }
+
+  /**
+   * Regression test: registering a counter on an exporter that was never initialized must not
+   * throw. The maps are initialized at declaration, so a missing {@code doInit()} is harmless.
+   */
+  @Test
+  public void counterRegistrationWithoutInitDoesNotThrow() {
+    OpenTelemetryApolloClientMetricsExporter fresh = new OpenTelemetryApolloClientMetricsExporter();
+    // doInit() is deliberately not called.
+
+    String name = "test_counter";
+    Map<String, String> tags = new HashMap<>();
+    tags.put("namespace", "application");
+
+    io.opentelemetry.api.metrics.LongCounterBuilder counterBuilder =
+        mock(io.opentelemetry.api.metrics.LongCounterBuilder.class);
+    io.opentelemetry.api.metrics.DoubleCounterBuilder doubleCounterBuilder =
+        mock(io.opentelemetry.api.metrics.DoubleCounterBuilder.class);
+    io.opentelemetry.api.metrics.DoubleCounter counter =
+        mock(io.opentelemetry.api.metrics.DoubleCounter.class);
+    when(meter.counterBuilder(name)).thenReturn(counterBuilder);
+    when(counterBuilder.setDescription(anyString())).thenReturn(counterBuilder);
+    when(counterBuilder.setUnit(anyString())).thenReturn(counterBuilder);
+    when(counterBuilder.ofDoubles()).thenReturn(doubleCounterBuilder);
+    when(doubleCounterBuilder.build()).thenReturn(counter);
+
+    fresh.registerOrUpdateCounterSample(name, tags, 1.0);
+    verify(counter).add(eq(1.0), any());
   }
 }
