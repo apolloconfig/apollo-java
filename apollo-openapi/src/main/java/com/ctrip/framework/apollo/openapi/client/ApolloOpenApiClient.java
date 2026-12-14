@@ -60,11 +60,12 @@ public class ApolloOpenApiClient {
       new GsonBuilder().setDateFormat(ApolloOpenApiConstants.JSON_DATE_FORMAT).create();
 
   private ApolloOpenApiClient(String portalUrl, String token, RequestConfig requestConfig,
-      int retryCount, IdempotentHttpMethod[] idempotentHttpMethods) {
+      int retryCount, IdempotentHttpMethod[] idempotentHttpMethods, long connectionTimeToLive,
+      TimeUnit connectionTimeToLiveUnit) {
     this.portalUrl = portalUrl;
     this.token = token;
-    CloseableHttpClient client =
-        createHttpClient(token, requestConfig, retryCount, idempotentHttpMethods);
+    CloseableHttpClient client = createHttpClient(token, requestConfig, retryCount,
+        idempotentHttpMethods, connectionTimeToLive, connectionTimeToLiveUnit);
 
     String baseUrl = this.portalUrl + ApolloOpenApiConstants.OPEN_API_V1_PREFIX;
     appService = new AppOpenApiService(client, baseUrl, GSON);
@@ -80,22 +81,19 @@ public class ApolloOpenApiClient {
    * OpenAPI authenticates with the Authorization header. The default cookie store would keep a
    * load balancer sticky cookie for the life of the process and pin every call to one Portal node.
    * Cookies are disabled, and pooled connections expire so new connections can be balanced again.
+   * Background eviction is not started: this client is not closeable, and each eviction thread
+   * would stay alive after the client is discarded.
    */
   private static CloseableHttpClient createHttpClient(String token, RequestConfig requestConfig,
-      int retryCount, IdempotentHttpMethod[] idempotentHttpMethods) {
+      int retryCount, IdempotentHttpMethod[] idempotentHttpMethods, long connectionTimeToLive,
+      TimeUnit connectionTimeToLiveUnit) {
     return HttpClients.custom().setDefaultRequestConfig(requestConfig)
         .setRetryHandler(retryCount > 0
             ? new ApolloStandardHttpRequestRetryHandler(retryCount, idempotentHttpMethods)
             : null)
         .setDefaultHeaders(Lists.newArrayList(new BasicHeader("Authorization", token)))
         .disableCookieManagement()
-        .setConnectionTimeToLive(ApolloOpenApiConstants.CONNECTION_TIME_TO_LIVE_SECONDS,
-            TimeUnit.SECONDS)
-        .evictIdleConnections(ApolloOpenApiConstants.IDLE_CONNECTION_EVICT_SECONDS,
-            TimeUnit.SECONDS)
-        .evictExpiredConnections()
-        .setMaxConnPerRoute(ApolloOpenApiConstants.MAX_CONNECTIONS_PER_ROUTE)
-        .setMaxConnTotal(ApolloOpenApiConstants.MAX_CONNECTIONS_TOTAL).build();
+        .setConnectionTimeToLive(connectionTimeToLive, connectionTimeToLiveUnit).build();
   }
 
   public void createApp(OpenCreateAppDTO req) {
@@ -330,6 +328,8 @@ public class ApolloOpenApiClient {
     private int connectTimeout = -1;
     private int readTimeout = -1;
     private int retryCount = -1;
+    private long connectionTimeToLive = -1;
+    private TimeUnit connectionTimeToLiveUnit = TimeUnit.SECONDS;
     private IdempotentHttpMethod[] idempotentHttpMethods;
 
     /**
@@ -361,6 +361,16 @@ public class ApolloOpenApiClient {
      */
     public ApolloOpenApiClientBuilder withReadTimeout(int readTimeout) {
       this.readTimeout = readTimeout;
+      return this;
+    }
+
+    /**
+     * Overrides the pooled connection lifetime. Tests use a short value to observe rotation.
+     */
+    ApolloOpenApiClientBuilder withConnectionTimeToLive(long connectionTimeToLive,
+        TimeUnit connectionTimeToLiveUnit) {
+      this.connectionTimeToLive = connectionTimeToLive;
+      this.connectionTimeToLiveUnit = connectionTimeToLiveUnit;
       return this;
     }
 
@@ -398,11 +408,16 @@ public class ApolloOpenApiClient {
         readTimeout = ApolloOpenApiConstants.DEFAULT_READ_TIMEOUT;
       }
 
+      if (connectionTimeToLive < 0) {
+        connectionTimeToLive = ApolloOpenApiConstants.CONNECTION_TIME_TO_LIVE_SECONDS;
+        connectionTimeToLiveUnit = TimeUnit.SECONDS;
+      }
+
       RequestConfig requestConfig = RequestConfig.custom().setConnectTimeout(connectTimeout)
           .setSocketTimeout(readTimeout).build();
 
       return new ApolloOpenApiClient(portalUrl, token, requestConfig, retryCount,
-          idempotentHttpMethods);
+          idempotentHttpMethods, connectionTimeToLive, connectionTimeToLiveUnit);
     }
   }
 }

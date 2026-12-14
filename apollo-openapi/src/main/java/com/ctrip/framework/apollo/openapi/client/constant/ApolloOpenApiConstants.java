@@ -21,9 +21,6 @@ public interface ApolloOpenApiConstants {
   int DEFAULT_READ_TIMEOUT = 5000; // 5 seconds
   // Recycle pooled connections so a keep-alive connection is not pinned to one Portal node.
   int CONNECTION_TIME_TO_LIVE_SECONDS = 30;
-  int IDLE_CONNECTION_EVICT_SECONDS = 30;
-  int MAX_CONNECTIONS_PER_ROUTE = 20;
-  int MAX_CONNECTIONS_TOTAL = 50;
   String OPEN_API_V1_PREFIX = "/openapi/v1";
   String JSON_DATE_FORMAT = "yyyy-MM-dd'T'HH:mm:ss.SSSZ";
 
