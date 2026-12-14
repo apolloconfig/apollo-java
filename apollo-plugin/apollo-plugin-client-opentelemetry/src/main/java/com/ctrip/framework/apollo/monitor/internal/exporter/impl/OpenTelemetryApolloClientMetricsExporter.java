@@ -433,13 +433,6 @@ public class OpenTelemetryApolloClientMetricsExporter extends AbstractApolloClie
     private static final Field REGISTERED = findRegisteredField();
 
     /**
-     * Whether the registered instance could be inspected at all. A {@code null} field means the
-     * runtime denied the reflective access, which is different from "nothing is registered": in
-     * the former case the exporter has to report an unusable setup instead of buffering forever.
-     */
-    private static final boolean LEGACY_LOOKUP_USABLE = REGISTERED != null;
-
-    /**
      * Returns the registered global instance, or {@code null} when nothing is registered yet.
      *
      * @throws IllegalStateException when the runtime denied access to the global instance, so that
@@ -455,7 +448,25 @@ public class OpenTelemetryApolloClientMetricsExporter extends AbstractApolloClie
           throw new IllegalStateException("GlobalOpenTelemetry.getOrNoop() failed", e);
         }
       }
-      if (!LEGACY_LOOKUP_USABLE) {
+      return registeredOpenTelemetry(REGISTERED);
+    }
+
+    /**
+     * Reads the registered global instance from the private field, for API versions without
+     * {@code getOrNoop()}.
+     *
+     * <p>The lookup is a separate method so that it can be exercised with a field of a different
+     * class, which is what the legacy path does at runtime.
+     *
+     * @param registeredField the field holding the registered instance, {@code null} when the
+     *        reflective access was denied
+     * @return the registered global instance, or {@code null} when nothing is registered yet
+     * @throws IllegalStateException when the field cannot be read, so that the caller can disable
+     *         the exporter with an actionable message instead of silently buffering samples
+     *         forever
+     */
+    static OpenTelemetry registeredOpenTelemetry(Field registeredField) {
+      if (registeredField == null) {
         throw new IllegalStateException("The global OpenTelemetry instance cannot be inspected on "
             + "this OpenTelemetry API version: access to the private field of "
             + "GlobalOpenTelemetry was denied. Use OpenTelemetry 1.57.0 or later, or open the "
@@ -464,11 +475,8 @@ public class OpenTelemetryApolloClientMetricsExporter extends AbstractApolloClie
       // Legacy API version: read the registered instance directly. This must not go through
       // GlobalOpenTelemetry.get(), because that accessor claims the global slot with a no-op
       // instance when nothing is registered, which would break a later buildAndRegisterGlobal().
-      if (REGISTERED == null) {
-        return null;
-      }
       try {
-        Object registered = REGISTERED.get(null);
+        Object registered = registeredField.get(null);
         if (registered == null) {
           return null;
         }
