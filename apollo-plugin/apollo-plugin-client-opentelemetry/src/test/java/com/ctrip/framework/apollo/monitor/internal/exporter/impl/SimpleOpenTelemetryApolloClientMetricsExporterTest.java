@@ -108,6 +108,20 @@ public class SimpleOpenTelemetryApolloClientMetricsExporterTest {
   }
 
   /**
+   * Reads a stream fully. {@link java.io.InputStream#readAllBytes()} is Java 9 and later, but this
+   * module is still built with JDK 8, so the bytes are collected manually.
+   */
+  private static byte[] readAllBytes(java.io.InputStream in) throws java.io.IOException {
+    java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+    byte[] buffer = new byte[4096];
+    int read;
+    while ((read = in.read(buffer)) != -1) {
+      out.write(buffer, 0, read);
+    }
+    return out.toByteArray();
+  }
+
+  /**
    * Regression test: the exporter must stay loadable and instantiable when the OpenTelemetry API is
    * absent from the classpath.
    *
@@ -142,7 +156,7 @@ public class SimpleOpenTelemetryApolloClientMetricsExporterTest {
               if (in == null) {
                 throw new ClassNotFoundException(name);
               }
-              bytes = in.readAllBytes();
+              bytes = readAllBytes(in);
             } catch (java.io.IOException e) {
               throw new ClassNotFoundException(name, e);
             }
