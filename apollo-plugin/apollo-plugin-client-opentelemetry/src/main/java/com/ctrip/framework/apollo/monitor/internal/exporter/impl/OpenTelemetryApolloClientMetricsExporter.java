@@ -29,6 +29,8 @@ import io.opentelemetry.api.metrics.MeterProvider;
 import io.opentelemetry.api.metrics.ObservableDoubleGauge;
 import io.opentelemetry.api.metrics.ObservableDoubleMeasurement;
 
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import org.slf4j.Logger;
@@ -37,16 +39,24 @@ import org.slf4j.Logger;
  * OpenTelemetry implementation of Apollo client metrics exporter.
  * Only uses OpenTelemetry API layer (no SDK dependency).
  *
- * <p>Two design notes that matter for correctness:
+ * <p>Design notes that matter for correctness:
  *
  * <ul>
- *   <li>The global OpenTelemetry instance is never claimed eagerly.
- *       {@link GlobalOpenTelemetry#get()} registers a no-op global as a side effect, which would
- *       make a later {@code OpenTelemetrySdk.buildAndRegisterGlobal()} fail with
- *       {@link IllegalStateException}.
- *       This exporter therefore uses {@link GlobalOpenTelemetry#getOrNoop()} and re-resolves the
- *       global on every use, so it works whether Apollo starts before or after the application's
- *       OpenTelemetry SDK is registered.
+ *   <li>The global OpenTelemetry instance is never claimed eagerly. {@code
+ *       GlobalOpenTelemetry.get()} registers a no-op global as a side effect, which would make a
+ *       later {@code OpenTelemetrySdk.buildAndRegisterGlobal()} fail with
+ *       {@link IllegalStateException}. The global is therefore resolved without claiming it, and
+ *       re-resolved on every use, so the exporter works whether Apollo starts before or after the
+ *       application registers its SDK.
+ *   <li>The global is resolved through {@code GlobalOpenTelemetry.getOrNoop()} when the runtime
+ *       OpenTelemetry API provides it. That method only exists from OpenTelemetry 1.57.0 on, while
+ *       older BOMs (for example Spring Boot 3.3, which selects 1.37.0) do not have it. The lookup
+ *       is therefore reflective, and on older API versions the exporter peeks at the registered
+ *       instance instead, so that a missing method never surfaces as {@link NoSuchMethodError}.
+ *   <li>No OpenTelemetry metric type is instantiated while the class initializes. The factory
+ *       instantiates every exporter loaded through {@code ServiceLoader} before it checks {@code
+ *       isSupport}, so this class has to stay loadable when the OpenTelemetry API is absent
+ *       altogether (for example when the Prometheus exporter is selected).
  *   <li>Gauges are asynchronous (observable) instruments. A synchronous gauge only reports a point
  *       when it is set, so an idle collection cycle drops the series entirely for delta-preferred
  *       metric readers. Observable gauges are asked for their value on every collection, so the
@@ -63,23 +73,15 @@ public class OpenTelemetryApolloClientMetricsExporter extends AbstractApolloClie
   private static final String COUNTER_UNIT = "1";
   private static final String GAUGE_UNIT = "1";
 
-  /**
-   * Placeholder used when the OpenTelemetry API unexpectedly returns a null observable gauge.
-   */
-  private static final ObservableDoubleGauge NOOP_OBSERVABLE_GAUGE = new ObservableDoubleGauge() {
-    @Override
-    public void close() {
-      // nothing to close
-    }
-  };
-
   private final Logger logger =
       DeferredLoggerFactory.getLogger(OpenTelemetryApolloClientMetricsExporter.class);
 
   /**
-   * Latest known value of every gauge series, keyed by metric name plus attribute set.
+   * Latest known value of every gauge series. Indexed by metric name first and by attribute set
+   * second, so that a gauge callback only visits its own series and the reconciliation can iterate
+   * the metric names directly.
    */
-  private final Map<SeriesKey, Double> gaugeValues = new ConcurrentHashMap<>();
+  private final Map<String, Map<Attributes, Double>> gaugeValues = new ConcurrentHashMap<>();
 
   /**
    * Observable gauges created so far. An observable instrument is registered once per meter; the
@@ -87,12 +89,33 @@ public class OpenTelemetryApolloClientMetricsExporter extends AbstractApolloClie
    */
   private final Map<String, ObservableDoubleGauge> gaugeMap = new ConcurrentHashMap<>();
 
-  private Map<String, DoubleCounter> counterMap;
+  /**
+   * Metric names for which no observable gauge could be created. Used to avoid retrying a
+   * registration that the OpenTelemetry API rejected.
+   */
+  private final Map<String, Boolean> failedGauges = new ConcurrentHashMap<>();
+
+  /**
+   * Counters created so far, keyed by metric name.
+   */
+  private final Map<String, DoubleCounter> counterMap = new ConcurrentHashMap<>();
+
+  /**
+   * Counter deltas that were recorded while no meter was available. The listener has already reset
+   * its own counter to zero by the time the sample is handed over, so discarding the value here
+   * would lose it permanently. The deltas are flushed as soon as a meter becomes available.
+   */
+  private final Map<SeriesKey, Double> pendingCounters = new ConcurrentHashMap<>();
+
+  /**
+   * Guards the "meter unavailable" warning so that it is logged once per state change instead of
+   * once per sample. A default installation polls every ten seconds and reports dozens of samples
+   * per tick, which would otherwise flood the log while no SDK is registered.
+   */
+  private volatile boolean meterUnavailable;
 
   @Override
   public void doInit() {
-    // Initialize maps
-    counterMap = new ConcurrentHashMap<>();
     logger.info("OpenTelemetry metrics exporter initialized for meter: {}", METER_NAME);
   }
 
@@ -104,16 +127,20 @@ public class OpenTelemetryApolloClientMetricsExporter extends AbstractApolloClie
   @Override
   public void registerOrUpdateCounterSample(String name, Map<String, String> tags,
       double incrValue) {
+    Attributes attributes = getOrCreateAttributes(tags);
+    SeriesKey series = new SeriesKey(name, attributes);
+
     Meter meter = getMeter();
     if (meter == null) {
-      logger.warn("OpenTelemetry meter not available yet, skipping counter registration for '{}'",
-          name);
+      // Keep the delta instead of dropping it: the listener already reset its own counter.
+      pendingCounters.merge(series, incrValue, Double::sum);
       return;
     }
-    DoubleCounter counter = counterMap.computeIfAbsent(name, key -> meter.counterBuilder(key)
-        .setDescription("Apollo counter metrics").setUnit(COUNTER_UNIT).ofDoubles().build());
-    Attributes attributes = getOrCreateAttributes(tags);
-    counter.add(incrValue, attributes);
+    addToCounter(meter, name, attributes, incrValue);
+    Double pending = pendingCounters.remove(series);
+    if (pending != null) {
+      addToCounter(meter, name, attributes, pending);
+    }
 
     if (logger.isDebugEnabled()) {
       logger.debug("Updated OpenTelemetry counter '{}' with value: {}, tags: {}", name, incrValue,
@@ -126,12 +153,10 @@ public class OpenTelemetryApolloClientMetricsExporter extends AbstractApolloClie
     // Remember the latest value of this series. The observable gauge callback reports it on every
     // collection, so a series is not lost while it stays idle.
     Attributes attributes = getOrCreateAttributes(tags);
-    gaugeValues.put(new SeriesKey(name, attributes), value);
+    gaugeValues.computeIfAbsent(name, key -> new ConcurrentHashMap<>()).put(attributes, value);
 
     Meter meter = getMeter();
     if (meter == null) {
-      logger.warn("OpenTelemetry meter not available yet, skipping gauge registration for '{}'",
-          name);
       return;
     }
     registerGauge(meter, name);
@@ -142,57 +167,63 @@ public class OpenTelemetryApolloClientMetricsExporter extends AbstractApolloClie
   }
 
   /**
+   * Adds the given delta to the counter of the metric, creating the counter on first use.
+   */
+  private void addToCounter(Meter meter, String name, Attributes attributes, double delta) {
+    DoubleCounter counter = counterMap.computeIfAbsent(name, key -> meter.counterBuilder(key)
+        .setDescription("Apollo counter metrics").setUnit(COUNTER_UNIT).ofDoubles().build());
+    counter.add(delta, attributes);
+  }
+
+  /**
    * Creates the observable gauge for the given metric name if it does not exist yet. The
    * registration is idempotent, so calling it repeatedly for the same name is a no-op.
    */
   private void registerGauge(Meter meter, String name) {
-    // A null gauge is not expected from the OpenTelemetry API, but be defensive so that a
-    // failure here does not break the metrics collection.
-    gaugeMap.computeIfAbsent(name, key -> {
-      ObservableDoubleGauge gauge =
-          meter.gaugeBuilder(key).setDescription("Apollo gauge metrics").setUnit(GAUGE_UNIT)
-              .buildWithCallback(measurement -> reportGaugeValues(measurement, key));
-      return gauge != null ? gauge : NOOP_OBSERVABLE_GAUGE;
-    });
+    if (gaugeMap.containsKey(name) || failedGauges.containsKey(name)) {
+      return;
+    }
+    ObservableDoubleGauge gauge = meter.gaugeBuilder(name).setDescription("Apollo gauge metrics")
+        .setUnit(GAUGE_UNIT).buildWithCallback(measurement -> reportGaugeValues(measurement, name));
+    if (gauge == null) {
+      failedGauges.put(name, Boolean.TRUE);
+      return;
+    }
+    gaugeMap.put(name, gauge);
   }
 
   /**
-   * Reconciles the cached gauge values with the registered observable gauges.
+   * Reconciles the cached values with the registered instruments.
    *
-   * <p>A gauge value that was recorded before the OpenTelemetry SDK was registered is cached but
-   * cannot be exported yet, because no meter is available at that point. Without this
-   * reconciliation the observable gauge would only be created once the very same metric name was
-   * updated again, and the cached value would stay invisible until then. This method is called from
-   * the periodic export so that the gauges are created as soon as an SDK becomes available.
+   * <p>Samples that are recorded before the OpenTelemetry SDK is registered are buffered but cannot
+   * be exported yet, because no meter is available at that point. Without this reconciliation the
+   * observable gauge would only be created once the very same metric name was updated again, and
+   * the buffered counter deltas would never be flushed. This method is called from the periodic
+   * export so that the buffered data is exported as soon as an SDK becomes available.
    */
-  private void reconcilePendingGauges() {
+  private void reconcilePendingSamples() {
     Meter meter = getMeter();
     if (meter == null) {
       return;
     }
-    for (String name : cachedGaugeNames()) {
+    for (SeriesKey series : pendingCounters.keySet()) {
+      Double delta = pendingCounters.remove(series);
+      if (delta != null) {
+        addToCounter(meter, series.name, series.attributes, delta);
+      }
+    }
+    for (String name : gaugeValues.keySet()) {
       registerGauge(meter, name);
     }
   }
 
   /**
-   * Collects the distinct metric names of all cached gauge values.
-   */
-  private java.util.Set<String> cachedGaugeNames() {
-    java.util.Set<String> names = new java.util.HashSet<>();
-    for (SeriesKey series : gaugeValues.keySet()) {
-      names.add(series.name);
-    }
-    return names;
-  }
-
-  /**
-   * Called by the periodic export before the listeners are processed, so that gauges which were
-   * cached before the OpenTelemetry SDK became available are registered and exported.
+   * Called by the periodic export before the listeners are processed, so that samples which were
+   * buffered before the OpenTelemetry SDK became available are exported.
    */
   @Override
   protected void updateMetricsData() {
-    reconcilePendingGauges();
+    reconcilePendingSamples();
     if (listeners != null) {
       super.updateMetricsData();
     }
@@ -200,22 +231,21 @@ public class OpenTelemetryApolloClientMetricsExporter extends AbstractApolloClie
 
   /**
    * Reports every cached gauge value of the given metric to the SDK. Invoked on each collection by
-   * the SDK, which keeps idle series alive.
+   * the SDK, which keeps idle series alive. Only the series of this metric are visited.
    */
   private void reportGaugeValues(ObservableDoubleMeasurement measurement, String metricName) {
-    gaugeValues.forEach((series, value) -> {
-      if (!series.name.equals(metricName)) {
-        return;
-      }
-      measurement.record(value, series.attributes);
-    });
+    Map<Attributes, Double> series = gaugeValues.get(metricName);
+    if (series == null) {
+      return;
+    }
+    series.forEach((attributes, value) -> measurement.record(value, attributes));
   }
 
   @Override
   public String response() {
     // Return simple status information since we're only using API layer
-    int counterCount = counterMap != null ? counterMap.size() : 0;
-    int gaugeCount = gaugeMap != null ? gaugeMap.size() : 0;
+    int counterCount = counterMap.size();
+    int gaugeCount = gaugeMap.size();
 
     String meterStatus = getMeter() != null ? METER_NAME : "not initialized";
     return String.format(
@@ -224,26 +254,60 @@ public class OpenTelemetryApolloClientMetricsExporter extends AbstractApolloClie
   }
 
   /**
-   * Resolves the meter from the currently registered global OpenTelemetry instance.
-   *
-   * <p>{@link GlobalOpenTelemetry#getOrNoop()} is used on purpose: unlike {@link
-   * GlobalOpenTelemetry#get()} it does not claim the global slot, so an application that registers
-   * its OpenTelemetry SDK later is not affected by this exporter having been initialized first.
-   * The global is re-resolved on every call so that the exporter picks up the SDK once it is
-   * registered.
+   * Resolves the meter from the currently registered global OpenTelemetry instance, without
+   * claiming the global slot. The global is re-resolved on every call so that the exporter picks up
+   * the application SDK once it is registered.
    *
    * @return the meter, or {@code null} when no OpenTelemetry SDK is registered yet
    */
   private Meter getMeter() {
-    OpenTelemetry openTelemetry = GlobalOpenTelemetry.getOrNoop();
-    if (openTelemetry == OpenTelemetry.noop()) {
+    try {
+      OpenTelemetry openTelemetry = GlobalLookup.registeredOpenTelemetry();
+      if (openTelemetry == null) {
+        logMeterUnavailableOnce();
+        return null;
+      }
+      MeterProvider meterProvider = openTelemetry.getMeterProvider();
+      if (meterProvider == null) {
+        logMeterUnavailableOnce();
+        return null;
+      }
+      Meter meter = meterProvider.meterBuilder(METER_NAME).build();
+      if (meterUnavailable) {
+        meterUnavailable = false;
+        logger.info("OpenTelemetry meter '{}' is available again, metrics are exported",
+            METER_NAME);
+      }
+      return meter;
+    } catch (Throwable t) {
+      // NoClassDefFoundError when the OpenTelemetry API is absent, NoSuchMethodError on an
+      // incompatible API version, IllegalStateException from the global accessor, ...
+      // Degrade instead of failing the caller's configuration access.
+      logMeterUnavailableOnce(t);
       return null;
     }
-    MeterProvider meterProvider = openTelemetry.getMeterProvider();
-    if (meterProvider == null) {
-      return null;
+  }
+
+  private void logMeterUnavailableOnce() {
+    if (!meterUnavailable) {
+      meterUnavailable = true;
+      logger.warn(
+          "No OpenTelemetry SDK is registered yet, Apollo client metrics are buffered until one "
+              + "becomes available. Register an OpenTelemetry SDK with "
+              + "OpenTelemetrySdk.buildAndRegisterGlobal(), and make sure the OpenTelemetry API on "
+              + "the classpath is at least 1.37.0.");
     }
-    return meterProvider.meterBuilder(METER_NAME).build();
+  }
+
+  private void logMeterUnavailableOnce(Throwable cause) {
+    if (!meterUnavailable) {
+      meterUnavailable = true;
+      logger.warn(
+          "The OpenTelemetry global instance cannot be used, Apollo client metrics are buffered "
+              + "until a compatible OpenTelemetry API and SDK are available. Make sure the "
+              + "OpenTelemetry API on the classpath is at least 1.37.0.",
+          cause);
+    }
   }
 
   private Attributes getOrCreateAttributes(Map<String, String> tags) {
@@ -256,7 +320,77 @@ public class OpenTelemetryApolloClientMetricsExporter extends AbstractApolloClie
   }
 
   /**
-   * Identifies a gauge series by its metric name and attribute set.
+   * Resolves the registered global OpenTelemetry instance without claiming the global slot.
+   *
+   * <p>The lookup lives in its own class on purpose: it is only initialized when a meter is
+   * actually needed, so the exporter itself stays loadable when the OpenTelemetry API is absent
+   * from the classpath.
+   */
+  private static final class GlobalLookup {
+
+    /**
+     * {@code GlobalOpenTelemetry.getOrNoop()}, available from OpenTelemetry 1.57.0 on. {@code null}
+     * when the runtime API version does not provide it.
+     */
+    private static final Method GET_OR_NOOP = findGetOrNoop();
+
+    /**
+     * The field holding the registered global instance, used as a fallback on API versions without
+     * {@code getOrNoop()} so that the slot can be inspected without being claimed.
+     */
+    private static final Field REGISTERED = findRegisteredField();
+
+    /**
+     * Returns the registered global instance, or {@code null} when nothing is registered yet.
+     */
+    static OpenTelemetry registeredOpenTelemetry() {
+      if (GET_OR_NOOP != null) {
+        try {
+          OpenTelemetry openTelemetry = (OpenTelemetry) GET_OR_NOOP.invoke(null);
+          return openTelemetry == OpenTelemetry.noop() ? null : openTelemetry;
+        } catch (Exception e) {
+          throw new IllegalStateException("GlobalOpenTelemetry.getOrNoop() failed", e);
+        }
+      }
+      // Legacy API version: read the registered instance directly. This must not go through
+      // GlobalOpenTelemetry.get(), because that accessor claims the global slot with a no-op
+      // instance when nothing is registered, which would break a later buildAndRegisterGlobal().
+      if (REGISTERED == null) {
+        return null;
+      }
+      try {
+        Object registered = REGISTERED.get(null);
+        if (registered == null) {
+          return null;
+        }
+        // Something is registered already, so the accessor cannot claim anything new.
+        return GlobalOpenTelemetry.get();
+      } catch (Exception e) {
+        throw new IllegalStateException("GlobalOpenTelemetry instance lookup failed", e);
+      }
+    }
+
+    private static Method findGetOrNoop() {
+      try {
+        return GlobalOpenTelemetry.class.getMethod("getOrNoop");
+      } catch (Throwable t) {
+        return null;
+      }
+    }
+
+    private static Field findRegisteredField() {
+      try {
+        Field field = GlobalOpenTelemetry.class.getDeclaredField("globalOpenTelemetry");
+        field.setAccessible(true);
+        return field;
+      } catch (Throwable t) {
+        return null;
+      }
+    }
+  }
+
+  /**
+   * Identifies a series by its metric name and attribute set.
    */
   private static final class SeriesKey {
 
