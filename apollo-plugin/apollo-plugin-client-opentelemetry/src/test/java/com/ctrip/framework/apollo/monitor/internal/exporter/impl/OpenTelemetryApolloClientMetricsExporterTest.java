@@ -288,6 +288,39 @@ public class OpenTelemetryApolloClientMetricsExporterTest {
   }
 
   /**
+   * Regression test: when the global OpenTelemetry instance cannot be inspected, the exporter must
+   * disable itself instead of buffering samples forever.
+   *
+   * <p>An unusable lookup is different from "no SDK is registered": only the latter is resolved by
+   * registering an SDK later. The lookup therefore has to tell the two apart, so that the exporter
+   * can disable itself with an actionable message.
+   */
+  @Test
+  public void unusableGlobalLookupDisablesTheExporter() {
+    // The lookup fails the same way it would fail when the runtime denies the reflective access.
+    globalOpenTelemetryMock.when(GlobalOpenTelemetry::getOrNoop)
+        .thenThrow(new IllegalStateException("the global instance cannot be inspected"));
+
+    exporter.registerOrUpdateCounterSample("apollo_client_exception_num", new HashMap<>(), 1.0);
+
+    assertTrue("the exporter must disable itself when the lookup is unusable", isDisabled());
+    assertTrue("the status must report that no meter is available",
+        exporter.response().contains("not initialized"));
+  }
+
+  private boolean isDisabled() {
+    try {
+      java.lang.reflect.Field field =
+          OpenTelemetryApolloClientMetricsExporter.class.getDeclaredField("disabled");
+      field.setAccessible(true);
+      return (Boolean) field.get(exporter);
+    } catch (Throwable t) {
+      throw new AssertionError(t);
+    }
+  }
+
+  /**
+   * Regression test: registering a counter on an exporter that was never initialized must not  /**
    * Regression test: registering a counter on an exporter that was never initialized must not
    * throw. The maps are initialized at declaration, so a missing {@code doInit()} is harmless.
    */

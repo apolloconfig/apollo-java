@@ -136,17 +136,20 @@ public class SimpleOpenTelemetryApolloClientMetricsExporterTest {
     final String exporterName = "com.ctrip.framework.apollo.monitor.internal.exporter.impl."
         + "OpenTelemetryApolloClientMetricsExporter";
 
+    // The whole exporter package is loaded child-first, so that the exporter and its helper
+    // classes are defined by the isolated loader. Otherwise the parent loader, which already has
+    // the classes, would be consulted first and the isolation would have no effect.
+    final String exporterPackage = "com.ctrip.framework.apollo.monitor.internal.exporter.impl.";
+
     ClassLoader withoutOpenTelemetry = new ClassLoader(getClass().getClassLoader()) {
       @Override
       protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
         if (name.startsWith("io.opentelemetry.")) {
           throw new ClassNotFoundException(name);
         }
-        if (!exporterName.equals(name)) {
+        if (!name.startsWith(exporterPackage)) {
           return super.loadClass(name, resolve);
         }
-        // Child-first for the exporter itself, otherwise the parent loader (which already has the
-        // class) would be consulted first and no isolated copy would be defined.
         synchronized (getClassLoadingLock(name)) {
           Class<?> loaded = findLoadedClass(name);
           if (loaded == null) {
@@ -185,10 +188,46 @@ public class SimpleOpenTelemetryApolloClientMetricsExporterTest {
 
     Object instance = exporterClass.getDeclaredConstructor().newInstance();
 
+    // The initialization detects the missing API and disables the exporter.
+    java.lang.reflect.Method doInit = exporterClass.getMethod("doInit");
+    doInit.invoke(instance);
+
     java.lang.reflect.Method isSupport = exporterClass.getMethod("isSupport", String.class);
     assertTrue("isSupport must work without the OpenTelemetry API",
         (Boolean) isSupport.invoke(instance, "opentelemetry"));
     assertFalse("another exporter must not be claimed",
         (Boolean) isSupport.invoke(instance, "prometheus"));
+
+    // The collection thread must not fail either. Building the attributes of a sample touches an
+    // OpenTelemetry type, so the sample methods have to detect the missing API before that and
+    // disable the exporter instead of raising a NoClassDefFoundError on every tick.
+    java.lang.reflect.Field disabledField = exporterClass.getDeclaredField("disabled");
+    disabledField.setAccessible(true);
+
+    java.lang.reflect.Method registerCounter = exporterClass
+        .getMethod("registerOrUpdateCounterSample", String.class, Map.class, double.class);
+    java.lang.reflect.Method registerGauge = exporterClass.getMethod("registerOrUpdateGaugeSample",
+        String.class, Map.class, double.class);
+
+    Map<String, String> tags = new HashMap<>();
+    tags.put("namespace", "application");
+    try {
+      registerCounter.invoke(instance, "apollo_client_exception_num", tags, 1.0);
+      registerGauge.invoke(instance, "apollo_client_namespace_item_num", tags, 1.0);
+    } catch (java.lang.reflect.InvocationTargetException e) {
+      fail("the sample methods must not fail without the OpenTelemetry API, but got "
+          + e.getCause());
+    }
+
+    // The exporter must have disabled itself: without the OpenTelemetry API it cannot export
+    // anything, and the collection thread must not drain the listeners, because the samples
+    // could not be exported and would be lost.
+    assertTrue("the exporter must disable itself when the OpenTelemetry API is missing",
+        (Boolean) disabledField.get(instance));
+
+    // The status must report that the exporter is not initialized rather than throwing.
+    java.lang.reflect.Method response = exporterClass.getMethod("response");
+    assertNotNull("the status must be readable without the OpenTelemetry API",
+        response.invoke(instance));
   }
 }

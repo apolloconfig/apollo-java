@@ -343,6 +343,176 @@ public class OpenTelemetryApolloClientMetricsExporterIntegrationTest {
     }
   }
 
+  /**
+   * Regression test: a gauge update that races the periodic reconciliation must not register the
+   * same metric name twice.
+   *
+   * <p>A second registration would attach a second SDK callback and overwrite the first handle,
+   * leaving the first registration unreachable but still active, so the same series would be
+   * reported twice.
+   */
+  @Test
+  public void concurrentFirstRegistrationCreatesOnlyOneGauge() throws Exception {
+    GlobalOpenTelemetry.resetForTest();
+
+    InMemoryMetricReader reader = InMemoryMetricReader.create();
+    SdkMeterProvider provider = SdkMeterProvider.builder().registerMetricReader(reader).build();
+    OpenTelemetrySdk.builder().setMeterProvider(provider).buildAndRegisterGlobal();
+
+    try {
+      TestableExporter concurrentExporter = new TestableExporter();
+      concurrentExporter.doInit();
+
+      Map<String, String> tags = new HashMap<>();
+      tags.put("namespace", "application");
+
+      int threads = 8;
+      java.util.concurrent.CountDownLatch start = new java.util.concurrent.CountDownLatch(1);
+      java.util.concurrent.CountDownLatch done = new java.util.concurrent.CountDownLatch(threads);
+      for (int i = 0; i < threads; i++) {
+        new Thread(() -> {
+          try {
+            start.await();
+            concurrentExporter.registerOrUpdateGaugeSample("apollo_client_namespace_item_num", tags,
+                1.0);
+          } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+          } finally {
+            done.countDown();
+          }
+        }).start();
+      }
+      start.countDown();
+      assertTrue("the threads should finish",
+          done.await(20, java.util.concurrent.TimeUnit.SECONDS));
+
+      // The metric must be reported exactly once, with a single series.
+      assertEquals("the gauge must be registered exactly once", 1,
+          metricNameOccurrences(reader, "apollo_client_namespace_item_num"));
+      assertEquals("the gauge must report a single series", 1,
+          gaugePointCount(reader, "apollo_client_namespace_item_num"));
+    } finally {
+      GlobalOpenTelemetry.resetForTest();
+      provider.close();
+    }
+  }
+
+  /**
+   * Regression test: the gauge registration must be atomic per metric name.
+   *
+   * <p>Two threads that both pass the "does the gauge already exist" check would register the
+   * same name twice. The second registration attaches a second SDK callback and overwrites the
+   * first handle, so the first registration stays active but unreachable and the series is
+   * reported twice.
+   *
+   * <p>The race is made deterministic: the first thread is held inside the meter while the second
+   * one tries to register the same name. Without a lock the second thread would create a second
+   * instrument for the same name.
+   */
+  @Test
+  public void gaugeRegistrationIsAtomicPerName() throws Exception {
+    GlobalOpenTelemetry.resetForTest();
+
+    final java.util.concurrent.atomic.AtomicInteger gaugeBuilderCalls =
+        new java.util.concurrent.atomic.AtomicInteger();
+    final java.util.concurrent.CountDownLatch firstInsideMeter =
+        new java.util.concurrent.CountDownLatch(1);
+    final java.util.concurrent.CountDownLatch releaseFirst =
+        new java.util.concurrent.CountDownLatch(1);
+
+    // A meter whose gaugeBuilder blocks on the first call, so that the second thread runs while
+    // the first one is still inside the registration.
+    io.opentelemetry.api.metrics.Meter blockingMeter =
+        org.mockito.Mockito.mock(io.opentelemetry.api.metrics.Meter.class);
+    io.opentelemetry.api.metrics.DoubleGaugeBuilder gaugeBuilder =
+        org.mockito.Mockito.mock(io.opentelemetry.api.metrics.DoubleGaugeBuilder.class);
+    org.mockito.Mockito.when(gaugeBuilder.setDescription(org.mockito.Mockito.anyString()))
+        .thenReturn(gaugeBuilder);
+    org.mockito.Mockito.when(gaugeBuilder.setUnit(org.mockito.Mockito.anyString()))
+        .thenReturn(gaugeBuilder);
+
+    org.mockito.Mockito.when(blockingMeter.gaugeBuilder(org.mockito.Mockito.anyString()))
+        .thenAnswer(invocation -> {
+          if (gaugeBuilderCalls.incrementAndGet() == 1) {
+            firstInsideMeter.countDown();
+            try {
+              releaseFirst.await(10, java.util.concurrent.TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+              Thread.currentThread().interrupt();
+            }
+          }
+          return gaugeBuilder;
+        });
+    org.mockito.Mockito.when(gaugeBuilder.buildWithCallback(
+        org.mockito.ArgumentMatchers.<java.util.function.Consumer<io.opentelemetry.api.metrics.ObservableDoubleMeasurement>>any()))
+        .thenReturn(new io.opentelemetry.api.metrics.ObservableDoubleGauge() {
+          @Override
+          public void close() {
+            // nothing to close
+          }
+        });
+
+    io.opentelemetry.api.metrics.MeterProvider meterProvider =
+        org.mockito.Mockito.mock(io.opentelemetry.api.metrics.MeterProvider.class);
+    io.opentelemetry.api.metrics.MeterBuilder meterBuilder =
+        org.mockito.Mockito.mock(io.opentelemetry.api.metrics.MeterBuilder.class);
+    org.mockito.Mockito.when(meterProvider.meterBuilder("apollo-client")).thenReturn(meterBuilder);
+    org.mockito.Mockito.when(meterBuilder.build()).thenReturn(blockingMeter);
+
+    io.opentelemetry.api.OpenTelemetry openTelemetry =
+        org.mockito.Mockito.mock(io.opentelemetry.api.OpenTelemetry.class);
+    org.mockito.Mockito.when(openTelemetry.getMeterProvider()).thenReturn(meterProvider);
+    GlobalOpenTelemetry.set(openTelemetry);
+
+    try {
+      OpenTelemetryApolloClientMetricsExporter exporter =
+          new OpenTelemetryApolloClientMetricsExporter();
+      exporter.doInit();
+
+      Map<String, String> tags = new HashMap<>();
+      tags.put("namespace", "application");
+
+      Thread first = new Thread(() -> exporter
+          .registerOrUpdateGaugeSample("apollo_client_namespace_item_num", tags, 1.0));
+      first.start();
+
+      // Wait until the first thread is inside the meter.
+      assertTrue("the first thread should reach the meter",
+          firstInsideMeter.await(10, java.util.concurrent.TimeUnit.SECONDS));
+
+      // The second thread tries to register the same name while the first one is still busy.
+      Thread second = new Thread(() -> exporter
+          .registerOrUpdateGaugeSample("apollo_client_namespace_item_num", tags, 2.0));
+      second.start();
+
+      // Give the second thread a chance to run into the race.
+      Thread.sleep(200);
+      releaseFirst.countDown();
+
+      first.join(10000);
+      second.join(10000);
+
+      assertEquals("the gauge must be registered exactly once", 1, gaugeBuilderCalls.get());
+    } finally {
+      releaseFirst.countDown();
+      GlobalOpenTelemetry.resetForTest();
+    }
+  }
+
+  /**
+   * Counts how often a metric name appears in the collected metrics. A duplicated registration
+   * shows up as the same metric name reported by more than one instrument.
+   */
+  private int metricNameOccurrences(InMemoryMetricReader metricReader, String metricName) {
+    int count = 0;
+    for (MetricData md : metricReader.collectAllMetrics()) {
+      if (metricName.equals(md.getName())) {
+        count++;
+      }
+    }
+    return count;
+  }
+
   private int counterPointCount(InMemoryMetricReader metricReader, String metricName) {
     int count = 0;
     for (MetricData md : metricReader.collectAllMetrics()) {
