@@ -73,6 +73,7 @@ public class OpenTelemetryApolloClientMetricsExporter extends AbstractApolloClie
   private static final String COUNTER_UNIT = "1";
   private static final String GAUGE_UNIT = "1";
 
+
   private final Logger logger =
       DeferredLoggerFactory.getLogger(OpenTelemetryApolloClientMetricsExporter.class);
 
@@ -96,6 +97,12 @@ public class OpenTelemetryApolloClientMetricsExporter extends AbstractApolloClie
   private final Map<String, Boolean> failedGauges = new ConcurrentHashMap<>();
 
   /**
+   * Guards the creation of the observable gauges, so that a gauge update racing the periodic
+   * reconciliation cannot register the same metric name twice.
+   */
+  private final Object gaugeRegistrationLock = new Object();
+
+  /**
    * Counters created so far, keyed by metric name.
    */
   private final Map<String, DoubleCounter> counterMap = new ConcurrentHashMap<>();
@@ -114,9 +121,39 @@ public class OpenTelemetryApolloClientMetricsExporter extends AbstractApolloClie
    */
   private volatile boolean meterUnavailable;
 
+  /**
+   * Set when the OpenTelemetry API cannot be used at all, for example because it is absent from
+   * the classpath or the runtime denied access to the global instance.
+   *
+   * <p>In that state the exporter must not touch any OpenTelemetry type, not even to build the
+   * attributes of a sample: the always active collection thread would otherwise raise a
+   * {@link NoClassDefFoundError} on every tick.
+   */
+  private volatile boolean disabled;
+
   @Override
   public void doInit() {
+    // Check the OpenTelemetry API up front. When it is absent from the classpath, the exporter
+    // must not touch any OpenTelemetry type at all, not even to build the attributes of a
+    // sample: the always active collection thread would raise a NoClassDefFoundError on every
+    // tick.
+    if (!isOpenTelemetryApiAvailable()) {
+      disable("The OpenTelemetry API is not on the classpath", null);
+      return;
+    }
     logger.info("OpenTelemetry metrics exporter initialized for meter: {}", METER_NAME);
+  }
+
+  /**
+   * Checks whether the OpenTelemetry API can be used at all.
+   *
+   * <p>The check lives in a separate class on purpose: it must not reference an OpenTelemetry
+   * type itself, because the whole point is to find out whether such a type can be loaded. The
+   * helper is only initialized when the check runs, so the exporter itself stays loadable when
+   * the OpenTelemetry API is absent.
+   */
+  private static boolean isOpenTelemetryApiAvailable() {
+    return OpenTelemetryApiAvailability.isAvailable();
   }
 
   @Override
@@ -127,6 +164,11 @@ public class OpenTelemetryApolloClientMetricsExporter extends AbstractApolloClie
   @Override
   public void registerOrUpdateCounterSample(String name, Map<String, String> tags,
       double incrValue) {
+    if (disabled) {
+      // The OpenTelemetry API is unusable. Building the attributes would load an OpenTelemetry
+      // type and fail, so the sample is dropped instead of breaking the collection thread.
+      return;
+    }
     Attributes attributes = getOrCreateAttributes(tags);
     SeriesKey series = new SeriesKey(name, attributes);
 
@@ -150,6 +192,10 @@ public class OpenTelemetryApolloClientMetricsExporter extends AbstractApolloClie
 
   @Override
   public void registerOrUpdateGaugeSample(String name, Map<String, String> tags, double value) {
+    if (disabled) {
+      // See registerOrUpdateCounterSample: no OpenTelemetry type may be touched here.
+      return;
+    }
     // Remember the latest value of this series. The observable gauge callback reports it on every
     // collection, so a series is not lost while it stays idle.
     Attributes attributes = getOrCreateAttributes(tags);
@@ -178,18 +224,33 @@ public class OpenTelemetryApolloClientMetricsExporter extends AbstractApolloClie
   /**
    * Creates the observable gauge for the given metric name if it does not exist yet. The
    * registration is idempotent, so calling it repeatedly for the same name is a no-op.
+   *
+   * <p>The creation happens inside {@link ConcurrentHashMap#computeIfAbsent}, so a gauge update
+   * that races the periodic reconciliation cannot register the same name twice. A second
+   * registration would attach a second SDK callback and overwrite the first handle, leaving the
+   * first registration unreachable but still active.
    */
   private void registerGauge(Meter meter, String name) {
-    if (gaugeMap.containsKey(name) || failedGauges.containsKey(name)) {
+    if (failedGauges.containsKey(name)) {
       return;
     }
-    ObservableDoubleGauge gauge = meter.gaugeBuilder(name).setDescription("Apollo gauge metrics")
-        .setUnit(GAUGE_UNIT).buildWithCallback(measurement -> reportGaugeValues(measurement, name));
-    if (gauge == null) {
-      failedGauges.put(name, Boolean.TRUE);
-      return;
+    // The creation is guarded by a lock so that a gauge update racing the periodic
+    // reconciliation cannot register the same name twice. A second registration would attach a
+    // second SDK callback and overwrite the first handle, leaving the first registration
+    // unreachable but still active.
+    synchronized (gaugeRegistrationLock) {
+      if (gaugeMap.containsKey(name) || failedGauges.containsKey(name)) {
+        return;
+      }
+      ObservableDoubleGauge gauge =
+          meter.gaugeBuilder(name).setDescription("Apollo gauge metrics").setUnit(GAUGE_UNIT)
+              .buildWithCallback(measurement -> reportGaugeValues(measurement, name));
+      if (gauge == null) {
+        failedGauges.put(name, Boolean.TRUE);
+        return;
+      }
+      gaugeMap.put(name, gauge);
     }
-    gaugeMap.put(name, gauge);
   }
 
   /**
@@ -223,6 +284,11 @@ public class OpenTelemetryApolloClientMetricsExporter extends AbstractApolloClie
    */
   @Override
   protected void updateMetricsData() {
+    if (disabled) {
+      // Draining the listeners would reset their counters while the samples cannot be exported,
+      // so the samples would be lost. Leave the listeners untouched instead.
+      return;
+    }
     reconcilePendingSamples();
     if (listeners != null) {
       super.updateMetricsData();
@@ -279,12 +345,38 @@ public class OpenTelemetryApolloClientMetricsExporter extends AbstractApolloClie
             METER_NAME);
       }
       return meter;
+    } catch (NoClassDefFoundError | NoSuchMethodError e) {
+      // The OpenTelemetry API is absent or incompatible. The exporter cannot work at all, so it
+      // disables itself instead of failing on every collection tick.
+      disable("The OpenTelemetry API is missing or incompatible with this exporter", e);
+      return null;
+    } catch (IllegalStateException e) {
+      // The global instance cannot be inspected, for example because the runtime denied the
+      // reflective access. Buffering samples would never resolve that, so the exporter is
+      // disabled with an actionable message.
+      disable("The global OpenTelemetry instance cannot be inspected", e);
+      return null;
     } catch (Throwable t) {
-      // NoClassDefFoundError when the OpenTelemetry API is absent, NoSuchMethodError on an
-      // incompatible API version, IllegalStateException from the global accessor, ...
       // Degrade instead of failing the caller's configuration access.
       logMeterUnavailableOnce(t);
       return null;
+    }
+  }
+
+  /**
+   * Disables the exporter and reports the reason once.
+   */
+  private void disable(String reason, Throwable cause) {
+    if (disabled) {
+      return;
+    }
+    disabled = true;
+    if (cause == null) {
+      logger.warn("Apollo client metrics are not exported through OpenTelemetry because {}. "
+          + "The exporter has been disabled.", reason);
+    } else {
+      logger.warn("Apollo client metrics are not exported through OpenTelemetry because {}. "
+          + "The exporter has been disabled.", reason, cause);
     }
   }
 
@@ -341,7 +433,18 @@ public class OpenTelemetryApolloClientMetricsExporter extends AbstractApolloClie
     private static final Field REGISTERED = findRegisteredField();
 
     /**
+     * Whether the registered instance could be inspected at all. A {@code null} field means the
+     * runtime denied the reflective access, which is different from "nothing is registered": in
+     * the former case the exporter has to report an unusable setup instead of buffering forever.
+     */
+    private static final boolean LEGACY_LOOKUP_USABLE = REGISTERED != null;
+
+    /**
      * Returns the registered global instance, or {@code null} when nothing is registered yet.
+     *
+     * @throws IllegalStateException when the runtime denied access to the global instance, so that
+     *         the caller can disable the exporter with an actionable message instead of silently
+     *         buffering samples forever
      */
     static OpenTelemetry registeredOpenTelemetry() {
       if (GET_OR_NOOP != null) {
@@ -351,6 +454,12 @@ public class OpenTelemetryApolloClientMetricsExporter extends AbstractApolloClie
         } catch (Exception e) {
           throw new IllegalStateException("GlobalOpenTelemetry.getOrNoop() failed", e);
         }
+      }
+      if (!LEGACY_LOOKUP_USABLE) {
+        throw new IllegalStateException("The global OpenTelemetry instance cannot be inspected on "
+            + "this OpenTelemetry API version: access to the private field of "
+            + "GlobalOpenTelemetry was denied. Use OpenTelemetry 1.57.0 or later, or open the "
+            + "package for reflective access.");
       }
       // Legacy API version: read the registered instance directly. This must not go through
       // GlobalOpenTelemetry.get(), because that accessor claims the global slot with a no-op
