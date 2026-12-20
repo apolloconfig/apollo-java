@@ -7,6 +7,7 @@ Apollo Java 2.6.0
 ------------------
 
 * [Fix Apollo client local cache fallback for Spring Boot 3 executable JARs](https://github.com/apolloconfig/apollo-java/pull/136)
+* [Fix `ConfigService.getConfig(appId, namespace)` returning the default app's configuration for YAML and YML namespaces](https://github.com/apolloconfig/apollo-java/pull/140)
 * [Support `extendInfo`/`parentAppId` in OpenAPI `getNamespace(s)` client calls](https://github.com/apolloconfig/apollo-java/pull/144)
 * [Add an opt-in JUL to SLF4J bridge for MockWebServer logs](https://github.com/apolloconfig/apollo-java/pull/147)
 * [Fix Apollo bootstrap initialization on Spring Boot 4.2](https://github.com/apolloconfig/apollo-java/pull/152)

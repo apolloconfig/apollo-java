@@ -21,10 +21,23 @@ on:
   workflow_dispatch:
 
 jobs:
+  verify:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/build.yml
+
+  regression:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/release-regression.yml
+
   publish:
+    needs: [verify, regression]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
 
       - name: Set up Maven Central publishing credentials
         uses: actions/setup-java@v4

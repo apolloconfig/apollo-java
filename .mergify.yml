@@ -39,6 +39,8 @@ queue_rules:
       - "check-success = compat-spring-boot-spring-boot-2.7-jdk8"
       - "check-success = compat-spring-boot-spring-boot-3.3-jdk17"
       - "check-success = compat-spring-boot-spring-boot-4.0-jdk17"
+      - "check-success = compat-spring-boot-spring-boot-4.1-jdk17"
+      - "check-success = compat-spring-boot-spring-boot-4.2-jdk17"
       - "check-success = license"
       - "check-success = CLAssistant"
     merge_conditions: *single_commit_conditions
@@ -65,6 +67,8 @@ queue_rules:
       - "check-success = compat-spring-boot-spring-boot-2.7-jdk8"
       - "check-success = compat-spring-boot-spring-boot-3.3-jdk17"
       - "check-success = compat-spring-boot-spring-boot-4.0-jdk17"
+      - "check-success = compat-spring-boot-spring-boot-4.1-jdk17"
+      - "check-success = compat-spring-boot-spring-boot-4.2-jdk17"
       - "check-success = license"
       - "check-success = CLAssistant"
     merge_conditions: *multi_commit_conditions
