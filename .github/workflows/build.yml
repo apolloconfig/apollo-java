@@ -17,6 +17,7 @@
 name: build
 
 on:
+  workflow_call:
   push:
     branches: [ main ]
   pull_request:
@@ -95,6 +96,7 @@ jobs:
         retry_wait_seconds: 1
         command: mvn -B clean test -P travis jacoco:report -Dmaven.gitcommitid.skip=true
     - name: Upload coverage to Codecov
+      if: github.event_name == 'push' || github.event_name == 'pull_request'
       uses: codecov/codecov-action@v4
       with:
         files: ${{ github.workspace }}/apollo-*/target/site/jacoco/jacoco.xml
