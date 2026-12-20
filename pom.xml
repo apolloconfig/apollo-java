@@ -75,7 +75,7 @@
     <maven-deploy-plugin.version>2.8.2</maven-deploy-plugin.version>
     <central-publishing-maven-plugin.version>0.10.0</central-publishing-maven-plugin.version>
     <maven-javadoc-plugin.version>3.4.0</maven-javadoc-plugin.version>
-    <maven-gpg-plugin.version>3.0.1</maven-gpg-plugin.version>
+    <maven-gpg-plugin.version>3.2.8</maven-gpg-plugin.version>
     <spotless-maven-plugin.version>2.30.0</spotless-maven-plugin.version>
   </properties>
 
