@@ -17,7 +17,9 @@
 package com.ctrip.framework.apollo.monitor.internal.exporter.impl;
 
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 import static org.mockito.Mockito.any;
@@ -327,9 +329,10 @@ public class OpenTelemetryApolloClientMetricsExporterTest {
    */
   @Test
   public void unusableOpenTelemetryApiDisablesTheExporter() {
-    // The lookup fails the way it would fail with an incompatible API version.
-    globalOpenTelemetryMock.when(GlobalOpenTelemetry::getOrNoop)
-        .thenThrow(new NoSuchMethodError("getOrNoop"));
+    // The API is present, but the call fails with a linkage error, the way it would fail with an
+    // incompatible API version. The failure is raised by the call itself, so that the handler for
+    // linkage errors is really exercised.
+    when(openTelemetry.getMeterProvider()).thenThrow(new NoSuchMethodError("getMeterProvider"));
 
     exporter.registerOrUpdateCounterSample("apollo_client_exception_num", new HashMap<>(), 1.0);
 
@@ -389,14 +392,19 @@ public class OpenTelemetryApolloClientMetricsExporterTest {
     java.lang.reflect.Field field = LegacyGlobalHolder.class.getDeclaredField("instance");
     field.setAccessible(true);
 
-    // Nothing registered yet: the lookup must report that, without failing.
+    // Nothing registered yet: the lookup must report that, and it must not call get(), because
+    // that accessor would register a no-op instance and claim the global slot.
+    globalOpenTelemetryMock.when(GlobalOpenTelemetry::get).thenReturn(null);
     assertNull("nothing is registered yet", registeredWithField.invoke(null, field));
+    globalOpenTelemetryMock.verify(GlobalOpenTelemetry::get, org.mockito.Mockito.never());
 
     // A registered instance is handed to the accessor, which cannot claim anything new because
     // something is registered already.
     LegacyGlobalHolder.instance = OpenTelemetry.noop();
     try {
-      registeredWithField.invoke(null, field);
+      globalOpenTelemetryMock.when(GlobalOpenTelemetry::get).thenReturn(openTelemetry);
+      assertSame("the registered instance must be returned", openTelemetry,
+          registeredWithField.invoke(null, field));
     } finally {
       LegacyGlobalHolder.instance = null;
     }
@@ -429,6 +437,54 @@ public class OpenTelemetryApolloClientMetricsExporterTest {
    */
   private static class LegacyGlobalHolder {
     static Object instance;
+  }
+
+  /**
+   * Regression test: the OpenTelemetry Java Agent provides the global instance without ever
+   * writing it to the private field of {@code GlobalOpenTelemetry}.
+   *
+   * <p>Reading the field alone would report "no SDK registered" although the agent provides a
+   * working instance. With the agent option enabled the exporter asks for the instance instead.
+   */
+  @Test
+  public void agentProvidedGlobalInstanceIsUsedWhenTheOptionIsEnabled() throws Exception {
+    Class<?> lookup = Class.forName("com.ctrip.framework.apollo.monitor.internal.exporter.impl."
+        + "OpenTelemetryApolloClientMetricsExporter$GlobalLookup");
+    java.lang.reflect.Method registeredWithField =
+        lookup.getDeclaredMethod("registeredOpenTelemetry", java.lang.reflect.Field.class);
+    registeredWithField.setAccessible(true);
+
+    // The field is empty, but the agent answers with a working instance.
+    java.lang.reflect.Field field = LegacyGlobalHolder.class.getDeclaredField("instance");
+    field.setAccessible(true);
+    LegacyGlobalHolder.instance = null;
+
+    // Without the agent option the empty field means "no SDK registered".
+    assertNull("without the agent option an empty field means no SDK",
+        registeredWithField.invoke(null, field));
+
+    // With the agent option the accessor is used, so the agent provided instance is returned.
+    globalOpenTelemetryMock.when(GlobalOpenTelemetry::get).thenReturn(openTelemetry);
+    boolean agentAllowed = setAgentOption(true);
+    try {
+      assertNotNull("with the agent option the agent provided instance must be used",
+          registeredWithField.invoke(null, field));
+    } finally {
+      setAgentOption(agentAllowed);
+    }
+  }
+
+  /**
+   * Sets the agent option and returns the previous value.
+   */
+  private boolean setAgentOption(boolean value) {
+    String previous = System.getProperty("apollo.client.monitor.opentelemetry.use-agent");
+    if (value) {
+      System.setProperty("apollo.client.monitor.opentelemetry.use-agent", "true");
+    } else {
+      System.clearProperty("apollo.client.monitor.opentelemetry.use-agent");
+    }
+    return previous != null && Boolean.parseBoolean(previous);
   }
 
   /**
