@@ -497,15 +497,30 @@ public class OpenTelemetryApolloClientMetricsExporter extends AbstractApolloClie
      *         buffering samples forever
      */
     static OpenTelemetry registeredOpenTelemetry() {
-      if (GET_OR_NOOP != null) {
+      return registeredOpenTelemetry(GET_OR_NOOP, REGISTERED);
+    }
+
+    /**
+     * Resolves the registered global instance.
+     *
+     * <p>The lookup is a separate method so that both branches can be exercised from a test: the
+     * current API takes the {@code getOrNoop()} path, while an older API takes the legacy path
+     * that reads the private field.
+     *
+     * @param getOrNoop the {@code getOrNoop()} method, {@code null} on an API version without it
+     * @param registeredField the field holding the registered instance
+     * @return the registered global instance, or {@code null} when nothing is registered yet
+     */
+    static OpenTelemetry registeredOpenTelemetry(Method getOrNoop, Field registeredField) {
+      if (getOrNoop != null) {
         try {
-          OpenTelemetry openTelemetry = (OpenTelemetry) GET_OR_NOOP.invoke(null);
+          OpenTelemetry openTelemetry = (OpenTelemetry) getOrNoop.invoke(null);
           return openTelemetry == OpenTelemetry.noop() ? null : openTelemetry;
         } catch (Exception e) {
           throw new IllegalStateException("GlobalOpenTelemetry.getOrNoop() failed", e);
         }
       }
-      return registeredOpenTelemetry(REGISTERED);
+      return registeredOpenTelemetry(registeredField);
     }
 
     /**
