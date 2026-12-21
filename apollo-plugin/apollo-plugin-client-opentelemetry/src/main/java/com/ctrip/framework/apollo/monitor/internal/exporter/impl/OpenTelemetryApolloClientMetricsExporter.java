@@ -57,6 +57,22 @@ import org.slf4j.Logger;
  *       instantiates every exporter loaded through {@code ServiceLoader} before it checks {@code
  *       isSupport}, so this class has to stay loadable when the OpenTelemetry API is absent
  *       altogether (for example when the Prometheus exporter is selected).
+ *   <li>The global instance is looked up without claiming the global slot. The supported setups
+ *       are:
+ *       <ul>
+ *         <li>OpenTelemetry API 1.57.0 or later: the global is read through
+ *             {@code GlobalOpenTelemetry.getOrNoop()}, which never claims the slot.
+ *         <li>OpenTelemetry API 1.37.0 to 1.56.x, without the Java Agent: the registered instance
+ *             is read from the private field of {@code GlobalOpenTelemetry}, so a later
+ *             {@code buildAndRegisterGlobal()} still works.
+ *         <li>OpenTelemetry API 1.37.0 to 1.56.x, with the Java Agent: the agent intercepts
+ *             {@code GlobalOpenTelemetry.get()} and never writes the private field, so the field
+ *             alone cannot be used. Set the system property
+ *             {@code apollo.client.monitor.opentelemetry.use-agent=true} to let the exporter ask
+ *             for the instance through {@code get()}. Without that property the exporter reports
+ *             an uninitialized meter, because it cannot tell an agent provided instance from an
+ *             unset global.
+ *       </ul>
  *   <li>Gauges are asynchronous (observable) instruments. A synchronous gauge only reports a point
  *       when it is set, so an idle collection cycle drops the series entirely for delta-preferred
  *       metric readers. Observable gauges are asked for their value on every collection, so the
@@ -69,6 +85,13 @@ public class OpenTelemetryApolloClientMetricsExporter extends AbstractApolloClie
     implements ApolloClientMetricsExporter {
 
   private static final String OPENTELEMETRY = "opentelemetry";
+
+  /**
+   * System property that allows the OpenTelemetry Java Agent to provide the global instance.
+   *
+   * <p>See {@link GlobalLookup#isAgentAllowed()} for why this is opt-in.
+   */
+  static final String AGENT_OPTION = "apollo.client.monitor.opentelemetry.use-agent";
   private static final String METER_NAME = "apollo-client";
   private static final String COUNTER_UNIT = "1";
   private static final String GAUGE_UNIT = "1";
@@ -149,8 +172,7 @@ public class OpenTelemetryApolloClientMetricsExporter extends AbstractApolloClie
    *
    * <p>The check lives in a separate class on purpose: it must not reference an OpenTelemetry
    * type itself, because the whole point is to find out whether such a type can be loaded. The
-   * helper is only initialized when the check runs, so the exporter itself stays loadable when
-   * the OpenTelemetry API is absent.
+   * helper caches the result, so the check costs nothing after the first call.
    */
   private static boolean isOpenTelemetryApiAvailable() {
     return OpenTelemetryApiAvailability.isAvailable();
@@ -164,9 +186,11 @@ public class OpenTelemetryApolloClientMetricsExporter extends AbstractApolloClie
   @Override
   public void registerOrUpdateCounterSample(String name, Map<String, String> tags,
       double incrValue) {
-    if (disabled) {
+    if (disabled || !isOpenTelemetryApiAvailable()) {
       // The OpenTelemetry API is unusable. Building the attributes would load an OpenTelemetry
-      // type and fail, so the sample is dropped instead of breaking the collection thread.
+      // type and fail, so the sample is dropped instead of breaking the collection thread. The
+      // availability is checked here as well, because the exporter may be used before it was
+      // initialized.
       return;
     }
     Attributes attributes = getOrCreateAttributes(tags);
@@ -192,7 +216,7 @@ public class OpenTelemetryApolloClientMetricsExporter extends AbstractApolloClie
 
   @Override
   public void registerOrUpdateGaugeSample(String name, Map<String, String> tags, double value) {
-    if (disabled) {
+    if (disabled || !isOpenTelemetryApiAvailable()) {
       // See registerOrUpdateCounterSample: no OpenTelemetry type may be touched here.
       return;
     }
@@ -300,6 +324,11 @@ public class OpenTelemetryApolloClientMetricsExporter extends AbstractApolloClie
    * the SDK, which keeps idle series alive. Only the series of this metric are visited.
    */
   private void reportGaugeValues(ObservableDoubleMeasurement measurement, String metricName) {
+    if (disabled) {
+      // The exporter was disabled after the gauges had been registered. The SDK keeps invoking
+      // the callback, but the cached values are stale from then on, so nothing is reported.
+      return;
+    }
     Map<Attributes, Double> series = gaugeValues.get(metricName);
     if (series == null) {
       return;
@@ -371,6 +400,16 @@ public class OpenTelemetryApolloClientMetricsExporter extends AbstractApolloClie
       return;
     }
     disabled = true;
+    // The SDK may keep invoking the callbacks of the gauges that were registered before. Closing
+    // them stops the SDK from asking for values that are stale from now on.
+    for (ObservableDoubleGauge gauge : gaugeMap.values()) {
+      try {
+        gauge.close();
+      } catch (Throwable t) {
+        // The gauge could not be closed, the callback reports nothing anyway.
+      }
+    }
+    gaugeMap.clear();
     if (cause == null) {
       logger.warn("Apollo client metrics are not exported through OpenTelemetry because {}. "
           + "The exporter has been disabled.", reason);
@@ -433,6 +472,24 @@ public class OpenTelemetryApolloClientMetricsExporter extends AbstractApolloClie
     private static final Field REGISTERED = findRegisteredField();
 
     /**
+     * Whether the OpenTelemetry Java Agent may provide the global instance.
+     *
+     * <p>The agent intercepts {@code GlobalOpenTelemetry.get()} and answers with its own instance,
+     * while the private field of {@code GlobalOpenTelemetry} stays null. Reading the field alone
+     * would therefore report "no SDK registered" although the agent provides a working one.
+     *
+     * <p>Using {@code get()} is opt-in, because on a plain runtime it registers a no-op instance
+     * as a side effect, which would break a later {@code buildAndRegisterGlobal()}. When the option
+     * is enabled the exporter asks for the instance anyway, so that an agent managed runtime works
+     * as well.
+     *
+     * <p>The option is read on every lookup, so that it can also be set at runtime.
+     */
+    static boolean isAgentAllowed() {
+      return Boolean.getBoolean(AGENT_OPTION);
+    }
+
+    /**
      * Returns the registered global instance, or {@code null} when nothing is registered yet.
      *
      * @throws IllegalStateException when the runtime denied access to the global instance, so that
@@ -477,11 +534,14 @@ public class OpenTelemetryApolloClientMetricsExporter extends AbstractApolloClie
       // instance when nothing is registered, which would break a later buildAndRegisterGlobal().
       try {
         Object registered = registeredField.get(null);
-        if (registered == null) {
+        if (registered == null && !isAgentAllowed()) {
           return null;
         }
-        // Something is registered already, so the accessor cannot claim anything new.
-        return GlobalOpenTelemetry.get();
+        // Something is registered already, so the accessor cannot claim anything new. With the
+        // agent option enabled this is also the way to reach an instance that the agent provides
+        // without ever being written to the private field.
+        OpenTelemetry openTelemetry = GlobalOpenTelemetry.get();
+        return openTelemetry == OpenTelemetry.noop() ? null : openTelemetry;
       } catch (Exception e) {
         throw new IllegalStateException("GlobalOpenTelemetry instance lookup failed", e);
       }

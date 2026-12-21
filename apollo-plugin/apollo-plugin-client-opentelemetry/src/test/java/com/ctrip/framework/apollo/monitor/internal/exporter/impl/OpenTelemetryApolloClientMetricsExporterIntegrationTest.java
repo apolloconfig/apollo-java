@@ -500,6 +500,50 @@ public class OpenTelemetryApolloClientMetricsExporterIntegrationTest {
   }
 
   /**
+   * Regression test: when the exporter is disabled after the gauges were registered, the SDK must
+   * not receive the stale values any more.
+   *
+   * <p>The SDK keeps invoking the callback of a registered observable gauge. Reporting the cached
+   * values from then on would publish stale observations indefinitely, and the gauges are closed
+   * when the exporter is disabled.
+   */
+  @Test
+  public void disabledExporterStopsReportingGauges() throws Exception {
+    GlobalOpenTelemetry.resetForTest();
+
+    InMemoryMetricReader reader = InMemoryMetricReader.create();
+    SdkMeterProvider provider = SdkMeterProvider.builder().registerMetricReader(reader).build();
+    OpenTelemetrySdk.builder().setMeterProvider(provider).buildAndRegisterGlobal();
+
+    try {
+      OpenTelemetryApolloClientMetricsExporter exporter =
+          new OpenTelemetryApolloClientMetricsExporter();
+      exporter.doInit();
+
+      Map<String, String> tags = new HashMap<>();
+      tags.put("namespace", "application");
+      exporter.registerOrUpdateGaugeSample("apollo_client_namespace_item_num", tags, 12.0);
+      exporter.updateMetricsData();
+
+      assertEquals("the gauge must be reported while the exporter is enabled", 1,
+          gaugePointCount(reader, "apollo_client_namespace_item_num"));
+
+      // The exporter is disabled, for example because the global instance became unusable.
+      java.lang.reflect.Field disabled =
+          OpenTelemetryApolloClientMetricsExporter.class.getDeclaredField("disabled");
+      disabled.setAccessible(true);
+      disabled.setBoolean(exporter, true);
+
+      // The SDK keeps asking for the value, but nothing must be reported any more.
+      assertEquals("a disabled exporter must not report stale values", 0,
+          gaugePointCount(reader, "apollo_client_namespace_item_num"));
+    } finally {
+      GlobalOpenTelemetry.resetForTest();
+      provider.close();
+    }
+  }
+
+  /**
    * Counts how often a metric name appears in the collected metrics. A duplicated registration
    * shows up as the same metric name reported by more than one instrument.
    */

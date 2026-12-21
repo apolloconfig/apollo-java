@@ -219,6 +219,22 @@ public class SimpleOpenTelemetryApolloClientMetricsExporterTest {
           + e.getCause());
     }
 
+    // The sample methods must also work on an instance that was never initialized, because the
+    // factory instantiates every exporter before it checks isSupport.
+    Class<?> freshExporterClass = Class.forName(exporterName, true, withoutOpenTelemetry);
+    Object freshInstance = freshExporterClass.getDeclaredConstructor().newInstance();
+    java.lang.reflect.Method freshCounter = freshExporterClass
+        .getMethod("registerOrUpdateCounterSample", String.class, Map.class, double.class);
+    java.lang.reflect.Method freshGauge = freshExporterClass
+        .getMethod("registerOrUpdateGaugeSample", String.class, Map.class, double.class);
+    try {
+      freshCounter.invoke(freshInstance, "apollo_client_exception_num", tags, 1.0);
+      freshGauge.invoke(freshInstance, "apollo_client_namespace_item_num", tags, 1.0);
+    } catch (java.lang.reflect.InvocationTargetException e) {
+      fail(
+          "the sample methods must not fail on an uninitialized exporter, but got " + e.getCause());
+    }
+
     // The exporter must have disabled itself: without the OpenTelemetry API it cannot export
     // anything, and the collection thread must not drain the listeners, because the samples
     // could not be exported and would be lost.
