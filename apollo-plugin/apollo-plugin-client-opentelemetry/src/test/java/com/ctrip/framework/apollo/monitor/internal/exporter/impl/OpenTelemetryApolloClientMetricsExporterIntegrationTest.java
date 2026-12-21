@@ -544,6 +544,47 @@ public class OpenTelemetryApolloClientMetricsExporterIntegrationTest {
   }
 
   /**
+   * Regression test: the gauges are closed when the exporter is disabled, so that the SDK stops
+   * asking for values that are stale from then on.
+   */
+  @Test
+  public void disabledExporterClosesTheRegisteredGauges() throws Exception {
+    GlobalOpenTelemetry.resetForTest();
+
+    InMemoryMetricReader reader = InMemoryMetricReader.create();
+    SdkMeterProvider provider = SdkMeterProvider.builder().registerMetricReader(reader).build();
+    OpenTelemetrySdk.builder().setMeterProvider(provider).buildAndRegisterGlobal();
+
+    try {
+      OpenTelemetryApolloClientMetricsExporter exporter =
+          new OpenTelemetryApolloClientMetricsExporter();
+      exporter.doInit();
+
+      Map<String, String> tags = new HashMap<>();
+      tags.put("namespace", "application");
+      exporter.registerOrUpdateGaugeSample("apollo_client_namespace_item_num", tags, 12.0);
+      exporter.updateMetricsData();
+
+      // The registered gauges are closed when the exporter is disabled.
+      java.lang.reflect.Field gaugeMap =
+          OpenTelemetryApolloClientMetricsExporter.class.getDeclaredField("gaugeMap");
+      gaugeMap.setAccessible(true);
+      java.util.Map<?, ?> gauges = (java.util.Map<?, ?>) gaugeMap.get(exporter);
+      assertFalse("the gauge must be registered before the exporter is disabled", gauges.isEmpty());
+
+      java.lang.reflect.Method disable = OpenTelemetryApolloClientMetricsExporter.class
+          .getDeclaredMethod("disable", String.class, Throwable.class);
+      disable.setAccessible(true);
+      disable.invoke(exporter, "test", null);
+
+      assertTrue("the registered gauges must be closed and dropped", gauges.isEmpty());
+    } finally {
+      GlobalOpenTelemetry.resetForTest();
+      provider.close();
+    }
+  }
+
+  /**
    * Counts how often a metric name appears in the collected metrics. A duplicated registration
    * shows up as the same metric name reported by more than one instrument.
    */

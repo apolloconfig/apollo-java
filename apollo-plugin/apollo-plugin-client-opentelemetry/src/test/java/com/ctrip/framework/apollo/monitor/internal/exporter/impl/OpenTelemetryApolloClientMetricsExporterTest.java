@@ -313,14 +313,7 @@ public class OpenTelemetryApolloClientMetricsExporterTest {
   }
 
   private boolean isDisabled() {
-    try {
-      java.lang.reflect.Field field =
-          OpenTelemetryApolloClientMetricsExporter.class.getDeclaredField("disabled");
-      field.setAccessible(true);
-      return (Boolean) field.get(exporter);
-    } catch (Throwable t) {
-      throw new AssertionError(t);
-    }
+    return isDisabled(exporter);
   }
 
   /**
@@ -475,6 +468,37 @@ public class OpenTelemetryApolloClientMetricsExporterTest {
   }
 
   /**
+   * Regression test: an API version without {@code getOrNoop()} takes the legacy path, which reads
+   * the registered instance from the private field.
+   */
+  @Test
+  public void legacyApiVersionTakesTheLegacyPath() throws Exception {
+    Class<?> lookup = Class.forName("com.ctrip.framework.apollo.monitor.internal.exporter.impl."
+        + "OpenTelemetryApolloClientMetricsExporter$GlobalLookup");
+    java.lang.reflect.Method registeredWithBoth = lookup.getDeclaredMethod(
+        "registeredOpenTelemetry", java.lang.reflect.Method.class, java.lang.reflect.Field.class);
+    registeredWithBoth.setAccessible(true);
+
+    java.lang.reflect.Field field = LegacyGlobalHolder.class.getDeclaredField("instance");
+    field.setAccessible(true);
+
+    // Without getOrNoop() the legacy path is used, and an empty field means no SDK.
+    globalOpenTelemetryMock.when(GlobalOpenTelemetry::get).thenReturn(null);
+    assertNull("without getOrNoop() an empty field means no SDK",
+        registeredWithBoth.invoke(null, null, field));
+
+    // A registered instance is returned.
+    LegacyGlobalHolder.instance = OpenTelemetry.noop();
+    try {
+      globalOpenTelemetryMock.when(GlobalOpenTelemetry::get).thenReturn(openTelemetry);
+      assertSame("the registered instance must be returned", openTelemetry,
+          registeredWithBoth.invoke(null, null, field));
+    } finally {
+      LegacyGlobalHolder.instance = null;
+    }
+  }
+
+  /**
    * Sets the agent option and returns the previous value.
    */
   private boolean setAgentOption(boolean value) {
@@ -485,6 +509,85 @@ public class OpenTelemetryApolloClientMetricsExporterTest {
       System.clearProperty("apollo.client.monitor.opentelemetry.use-agent");
     }
     return previous != null && Boolean.parseBoolean(previous);
+  }
+
+  /**
+   * Regression test: when the OpenTelemetry API is not on the classpath, the exporter disables
+   * itself during the initialization instead of failing on the first sample.
+   */
+  @Test
+  public void missingOpenTelemetryApiDisablesTheExporterOnInit() throws Exception {
+    // The availability is cached in a static field, so it is replaced through a fresh class
+    // loader that hides the OpenTelemetry API. The exporter and its helper are then loaded
+    // without the API, exactly like in an application that only uses the Prometheus exporter.
+    final String exporterPackage = "com.ctrip.framework.apollo.monitor.internal.exporter.impl.";
+
+    ClassLoader withoutApi = new ClassLoader(getClass().getClassLoader()) {
+      @Override
+      protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+        if (name.startsWith("io.opentelemetry.")) {
+          throw new ClassNotFoundException(name);
+        }
+        if (!name.startsWith(exporterPackage)) {
+          return super.loadClass(name, resolve);
+        }
+        synchronized (getClassLoadingLock(name)) {
+          Class<?> loaded = findLoadedClass(name);
+          if (loaded == null) {
+            byte[] bytes;
+            try (java.io.InputStream in = getClass().getClassLoader()
+                .getResourceAsStream(name.replace('.', '/') + ".class")) {
+              if (in == null) {
+                throw new ClassNotFoundException(name);
+              }
+              bytes = readAllBytes(in);
+            } catch (java.io.IOException e) {
+              throw new ClassNotFoundException(name, e);
+            }
+            loaded = defineClass(name, bytes, 0, bytes.length);
+          }
+          if (resolve) {
+            resolveClass(loaded);
+          }
+          return loaded;
+        }
+      }
+    };
+
+    Class<?> exporterClass = Class
+        .forName(exporterPackage + "OpenTelemetryApolloClientMetricsExporter", true, withoutApi);
+    Object exporter = exporterClass.getDeclaredConstructor().newInstance();
+    exporterClass.getMethod("doInit").invoke(exporter);
+
+    java.lang.reflect.Field disabled = exporterClass.getDeclaredField("disabled");
+    disabled.setAccessible(true);
+    assertTrue("the exporter must disable itself when the API is missing",
+        (Boolean) disabled.get(exporter));
+  }
+
+  /**
+   * Reads a stream fully. {@link java.io.InputStream#readAllBytes()} is Java 9 and later, but this
+   * module is still built with JDK 8, so the bytes are collected manually.
+   */
+  private static byte[] readAllBytes(java.io.InputStream in) throws java.io.IOException {
+    java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+    byte[] buffer = new byte[4096];
+    int read;
+    while ((read = in.read(buffer)) != -1) {
+      out.write(buffer, 0, read);
+    }
+    return out.toByteArray();
+  }
+
+  private boolean isDisabled(OpenTelemetryApolloClientMetricsExporter target) {
+    try {
+      java.lang.reflect.Field field =
+          OpenTelemetryApolloClientMetricsExporter.class.getDeclaredField("disabled");
+      field.setAccessible(true);
+      return (Boolean) field.get(target);
+    } catch (Throwable t) {
+      throw new AssertionError(t);
+    }
   }
 
   /**
