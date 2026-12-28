@@ -65,13 +65,14 @@ import org.slf4j.Logger;
  *         <li>OpenTelemetry API 1.37.0 to 1.56.x, without the Java Agent: the registered instance
  *             is read from the private field of {@code GlobalOpenTelemetry}, so a later
  *             {@code buildAndRegisterGlobal()} still works.
- *         <li>OpenTelemetry API 1.37.0 to 1.56.x, with the Java Agent: the agent intercepts
+ *         <li>With the Java Agent, on any API version: the agent intercepts
  *             {@code GlobalOpenTelemetry.get()} and never writes the private field, so the field
- *             alone cannot be used. Set the system property
+ *             alone cannot be used, and {@code getOrNoop()} may answer with a no-op even when the
+ *             API version provides it. Set the system property
  *             {@code apollo.client.monitor.opentelemetry.use-agent=true} to let the exporter ask
- *             for the instance through {@code get()}. Without that property the exporter reports
- *             an uninitialized meter, because it cannot tell an agent provided instance from an
- *             unset global.
+ *             for the instance through {@code get()}. The option takes precedence over the API
+ *             version lookup. Without it the exporter reports an uninitialized meter, because it
+ *             cannot tell an agent provided instance from an unset global.
  *       </ul>
  *   <li>Gauges are asynchronous (observable) instruments. A synchronous gauge only reports a point
  *       when it is set, so an idle collection cycle drops the series entirely for delta-preferred
@@ -512,6 +513,12 @@ public class OpenTelemetryApolloClientMetricsExporter extends AbstractApolloClie
      * @return the registered global instance, or {@code null} when nothing is registered yet
      */
     static OpenTelemetry registeredOpenTelemetry(Method getOrNoop, Field registeredField) {
+      // The agent option takes precedence over the API lookup. With the Java Agent the global
+      // instance is provided by instrumentation, so getOrNoop() may report a no-op even when the
+      // API version has it, while get() answers with a working instance.
+      if (isAgentAllowed()) {
+        return registeredOpenTelemetry(registeredField);
+      }
       if (getOrNoop != null) {
         try {
           OpenTelemetry openTelemetry = (OpenTelemetry) getOrNoop.invoke(null);

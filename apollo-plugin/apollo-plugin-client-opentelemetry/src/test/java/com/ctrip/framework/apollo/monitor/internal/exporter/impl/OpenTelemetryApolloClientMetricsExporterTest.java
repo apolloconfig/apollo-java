@@ -499,6 +499,44 @@ public class OpenTelemetryApolloClientMetricsExporterTest {
   }
 
   /**
+   * Regression test: the agent option takes precedence over the API version lookup. With the Java
+   * Agent and an API version that provides {@code getOrNoop()}, that method can report a no-op
+   * while {@code get()} answers with the agent provided instance, so without the option the
+   * exporter would be left without a meter.
+   */
+  @Test
+  public void agentOptionTakesPrecedenceOverGetOrNoop() throws Exception {
+    Class<?> lookup = Class.forName("com.ctrip.framework.apollo.monitor.internal.exporter.impl."
+        + "OpenTelemetryApolloClientMetricsExporter$GlobalLookup");
+    java.lang.reflect.Method registeredWithBoth = lookup.getDeclaredMethod(
+        "registeredOpenTelemetry", java.lang.reflect.Method.class, java.lang.reflect.Field.class);
+    registeredWithBoth.setAccessible(true);
+
+    // The API provides getOrNoop(), but it reports a no-op, while get() answers with the
+    // instance the agent provides. The private field is empty because the agent never writes it.
+    java.lang.reflect.Field field = LegacyGlobalHolder.class.getDeclaredField("instance");
+    field.setAccessible(true);
+    LegacyGlobalHolder.instance = null;
+
+    globalOpenTelemetryMock.when(GlobalOpenTelemetry::getOrNoop).thenReturn(OpenTelemetry.noop());
+    globalOpenTelemetryMock.when(GlobalOpenTelemetry::get).thenReturn(openTelemetry);
+
+    // Without the option getOrNoop() decides, and a no-op means no SDK.
+    assertNull("without the agent option getOrNoop() decides",
+        registeredWithBoth.invoke(null, GlobalOpenTelemetry.class.getMethod("getOrNoop"), field));
+
+    // With the option the agent provided instance must be used.
+    boolean agentAllowed = setAgentOption(true);
+    try {
+      assertSame("with the agent option get() must be used even though getOrNoop() exists",
+          openTelemetry,
+          registeredWithBoth.invoke(null, GlobalOpenTelemetry.class.getMethod("getOrNoop"), field));
+    } finally {
+      setAgentOption(agentAllowed);
+    }
+  }
+
+  /**
    * Sets the agent option and returns the previous value.
    */
   private boolean setAgentOption(boolean value) {
